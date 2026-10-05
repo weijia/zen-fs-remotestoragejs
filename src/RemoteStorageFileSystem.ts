@@ -525,7 +525,11 @@ export class RemoteStorageFileSystem extends FileSystem {
         const parentDir = parentPath ? `/${parentPath}/` : '/';
         await this.patchDirListingEntry(parentDir, getBasename(path), null);
         await this.flushSaveNow();
-        if (this.usePreciseMtime) {
+        // When `unlink()` is called on a `.mtime` sidecar itself (e.g. while
+        // pruning orphaned sidecars from readdir/pruneOrphanedMtimeSidecars),
+        // there is no "sidecar of a sidecar" to remove — skip it to avoid the
+        // nested-sidecar guard warning and a redundant DELETE.
+        if (this.usePreciseMtime && !isMtimeSidecar(path)) {
           await this.deleteMtimeSidecar(path);
         }
         this.updateSnapshotForPath(path, null);
@@ -545,8 +549,10 @@ export class RemoteStorageFileSystem extends FileSystem {
       await this.patchDirListingEntry(parentDir, getBasename(path), null);
       await this.flushSaveNow();
 
-      // Delete .mtime sidecar if precise mtime is enabled
-      if (this.usePreciseMtime) {
+      // Delete .mtime sidecar if precise mtime is enabled.
+      // Skip when `path` is itself a `.mtime` sidecar (orphan pruning) — there
+      // is no sidecar-of-sidecar to remove.
+      if (this.usePreciseMtime && !isMtimeSidecar(path)) {
         await this.deleteMtimeSidecar(path);
       }
 

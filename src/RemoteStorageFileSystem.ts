@@ -230,15 +230,19 @@ export class RemoteStorageFileSystem extends FileSystem {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), this.timeout);
       try {
+        // 用 Headers 逐项合并：`{ ...headersObject }` 展开 Headers 实例不会
+        // 复制任何条目，调用方设置的 Content-Type（如 application/x-directory）
+        // 会被静默丢弃。这里显式复制，保证 PUT 携带正确的类型。
+        const mergedHeaders = new Headers({
+          'Authorization': `Bearer ${this.config.token}`,
+          'Content-Type': 'application/json',
+          ...this.config.headers,
+        });
+        new Headers(options.headers).forEach((value, key) => mergedHeaders.set(key, value));
         const response = await fetch(url, {
           ...options,
           credentials: 'omit',
-          headers: {
-            'Authorization': `Bearer ${this.config.token}`,
-            'Content-Type': 'application/json',
-            ...this.config.headers,
-            ...options.headers,
-          },
+          headers: mergedHeaders,
           signal: controller.signal,
         });
         clearTimeout(timeoutId);
@@ -406,7 +410,11 @@ export class RemoteStorageFileSystem extends FileSystem {
     }
     const url = this.buildUrl(path);
     try {
-      // 直接写文件，不自动创建父目录
+      // 写入前逐级确保父目录存在：RemoteStorage 不允许在缺失的父目录下直接
+      // PUT 文件（服务端会返回 ENOENT / "no such file or directory"）。像
+      // `.meta/backends/x.json`、`.meta/app-data-groups/...` 这类嵌套路径在
+      // 冷环境（新建仓库、新设备、刚清过缓存）下必然遇到，所以先补齐父目录。
+      await this.ensureParentDirectories(path);
       let body: BodyInit;
       let contentType: string;
       if (typeof data === 'string') {
@@ -464,6 +472,51 @@ export class RemoteStorageFileSystem extends FileSystem {
         `Failed to write file ${path}: ${error instanceof Error ? error.message : String(error)}`
       );
     }
+  }
+
+  /**
+   * 写入前逐级确保父目录存在。
+   *
+   * RemoteStorage 要求父目录先存在，直接 PUT 一个深层文件（例如
+   * `.meta/backends/x.json`）会被服务端拒绝并返回 “no such file or
+   * directory”。这里从最外层开始逐级探测，缺失的目录用
+   * `Content-Type: application/x-directory` 的 PUT 创建，已存在的目录直接跳过。
+   */
+  private async ensureParentDirectories(path: string): Promise<void> {
+    const parent = getParentPath(path);
+    if (!parent) return;
+    let current = '';
+    for (const segment of parent.split('/')) {
+      current = current ? `${current}/${segment}` : segment;
+      const dirPath = `/${current}/`;
+      if (await this.exists(dirPath)) continue;
+      try {
+        await this.createRemoteDirectory(dirPath);
+      } catch (error) {
+        // 有些实现不支持 x-directory 的 PUT，而是在写入文件时自动创建父目录。
+        // 建目录失败不应直接中断写入：让后续的文件 PUT 决定成败，保持原有的
+        // 错误语义（真正的失败仍会从文件写入处抛出）。鉴权/权限错误除外。
+        if (error instanceof AuthenticationError || error instanceof PermissionDeniedError) {
+          throw error;
+        }
+      }
+    }
+  }
+
+  /**
+   * 用 remoteStorage 的目录 PUT（`application/x-directory`）创建一个目录。
+   * 409 表示并发创建，目标状态已达成，视为成功。
+   */
+  private async createRemoteDirectory(dirPath: string): Promise<void> {
+    const url = this.buildUrl(ensureDirectoryPath(dirPath));
+    const headers = new Headers(this.headers);
+    headers.set('Content-Type', 'application/x-directory');
+    const response = await this.makeRequest(url, { method: 'PUT', body: '', headers });
+    if (!response.ok && response.status !== 409) {
+      this.handleHttpError(response, dirPath, 'mkdir');
+    }
+    this.existenceCache.set(normalizePath(dirPath), { exists: true, ts: Date.now() });
+    this.logger.logResult('mkdir', dirPath, 'auto-created for nested write');
   }
 
   /**

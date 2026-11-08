@@ -11,14 +11,17 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      id-token: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # Node 24 => npm 11.x, required for OIDC / npm Trusted Publisher publish.
+      # Node 22 => npm 10.9.x only supports provenance signing, not OIDC auth.
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24'
           registry-url: 'https://registry.npmjs.org'
 
       - name: Install dependencies
@@ -31,7 +34,6 @@ jobs:
       - name: Build
         run: npm run build
 
+      # OIDC passwordless publish via npm Trusted Publisher (no NPM_TOKEN).
       - name: Publish to npm
-        run: npm publish --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --access public --provenance

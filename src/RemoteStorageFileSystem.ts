@@ -72,6 +72,13 @@ export class RemoteStorageFileSystem extends FileSystem {
   private headers: Headers;
   private timeout: number;
   readonly backendName: string;
+  /**
+   * Mount-point prefix of this connection (`basePath`, or `/` when empty).
+   * Printed in every log line as `scope=` because {@link buildUrl} prepends it
+   * to the Fs-relative `normalized` path: the same `normalized` path maps to
+   * different remote objects under different basePaths.
+   */
+  readonly backendScope: string;
   private readonly logger: ReturnType<typeof createLogger>;
 
   /**
@@ -148,7 +155,6 @@ export class RemoteStorageFileSystem extends FileSystem {
     
     // Set backend name for zen-fs-sync logging
     this.backendName = `RemoteStorage@${config.href.replace(/^https?:\/\//, '')}`;
-    this.logger = createLogger(this.backendName);
     // Normalize base URL
     this.baseUrl = config.href.endsWith('/') ? config.href.slice(0, -1) : config.href;
     
@@ -158,6 +164,9 @@ export class RemoteStorageFileSystem extends FileSystem {
     if (bp && !bp.startsWith('/')) bp = '/' + bp;
     if (bp && !bp.endsWith('/')) bp = bp + '/';
     this.config = { ...config, basePath: bp };
+    // The mount-point prefix shown in logs; '/' means "no basePath configured".
+    this.backendScope = bp || '/';
+    this.logger = createLogger(this.backendName, this.backendScope);
 
     // Sync baseline path (syncRootPath): the root probed by shouldSync() /
     // buildSnapshot() to detect remote changes. It is now derived internally
@@ -201,9 +210,10 @@ export class RemoteStorageFileSystem extends FileSystem {
   }
 
   /**
-   * Build full URL for a path
+   * Resolve the remote URL for a path without logging (used by log lines that
+   * need to show the real object address alongside the Fs-relative path).
    */
-  private buildUrl(path: string): string {
+  private urlFor(path: string): string {
     const basePath = this.config.basePath || '';
     const normalizedPath = normalizePath(path);
     const isDir = path === '/' || path.endsWith('/');
@@ -213,7 +223,15 @@ export class RemoteStorageFileSystem extends FileSystem {
     const fullPath = basePath.endsWith('/') && suffix.startsWith('/')
       ? basePath + suffix.slice(1)
       : basePath + suffix;
-    const url = this.baseUrl + fullPath;
+    return this.baseUrl + fullPath;
+  }
+
+  /**
+   * Build full URL for a path
+   */
+  private buildUrl(path: string): string {
+    const url = this.urlFor(path);
+    const isDir = path === '/' || path.endsWith('/');
     this.logger.log('buildUrl', path, { isDir, url });
     return url;
   }
@@ -317,8 +335,8 @@ export class RemoteStorageFileSystem extends FileSystem {
     await this.ensureCacheLoaded();
 
     // Full cache state dump for debugging
-    loggers.exists.log(`[RS-EXISTS] exists(${path}) backend=${this.backendName}`);
-    loggers.exists.log(`[RS-EXISTS]   cache state: ${this.dumpCacheState(path)}`);
+    loggers.exists.log(`exists(${path}) backend=${this.backendName} scope=${this.backendScope}`);
+    loggers.exists.log(`exists(${path}) cacheState=${this.dumpCacheState(path)}`);
 
     // Check existenceCache first
     const cached = this.existenceCache.get(normalized);
@@ -326,40 +344,40 @@ export class RemoteStorageFileSystem extends FileSystem {
       if (cached.exists) {
         // Positive result: respect TTL
         if (Date.now() - cached.ts < RemoteStorageFileSystem.POSITIVE_CACHE_TTL) {
-          loggers.exists.log(`[RS-EXISTS]   → true (existenceCache HIT: positive, age=${Date.now() - cached.ts}ms < ${RemoteStorageFileSystem.POSITIVE_CACHE_TTL}ms)`);
+          loggers.exists.log(`exists(${path}) result=true source=existenceCache-positive ageMs=${Date.now() - cached.ts} ttlMs=${RemoteStorageFileSystem.POSITIVE_CACHE_TTL}`);
           this.logger.logResult('exists', path, true, true);
           return true;
         }
-        loggers.exists.log(`[RS-EXISTS]   existenceCache positive EXPIRED (age=${Date.now() - cached.ts}ms), falling through to stat()`);
+        loggers.exists.log(`exists(${path}) cache=positive-expired ageMs=${Date.now() - cached.ts} next=stat`);
         // Positive cache expired — fall through to fresh stat() check
       } else {
         // Negative result: respect TTL
         if (Date.now() - cached.ts < RemoteStorageFileSystem.NEGATIVE_CACHE_TTL) {
-          loggers.exists.log(`[RS-EXISTS]   → false (existenceCache HIT: negative, age=${Date.now() - cached.ts}ms < ${RemoteStorageFileSystem.NEGATIVE_CACHE_TTL}ms)`);
+          loggers.exists.log(`exists(${path}) result=false source=existenceCache-negative ageMs=${Date.now() - cached.ts} ttlMs=${RemoteStorageFileSystem.NEGATIVE_CACHE_TTL}`);
           this.logger.logResult('exists', path, false, true);
           return false;
         }
-        loggers.exists.log(`[RS-EXISTS]   existenceCache negative EXPIRED (age=${Date.now() - cached.ts}ms), falling through to stat()`);
+        loggers.exists.log(`exists(${path}) cache=negative-expired ageMs=${Date.now() - cached.ts} next=stat`);
       }
     } else {
-      loggers.exists.log(`[RS-EXISTS]   existenceCache MISS for ${normalized}, calling stat()`);
+      loggers.exists.log(`exists(${path}) cache=miss normalized=${normalized} next=stat`);
     }
 
     try {
-      loggers.exists.log(`[RS-EXISTS]   calling stat(${path})...`);
+      loggers.exists.log(`exists(${path}) next=stat`);
       await this.stat(path);
       this.existenceCache.set(normalized, { exists: true, ts: Date.now() });
-      loggers.exists.log(`[RS-EXISTS]   → true (stat() succeeded, existenceCache updated)`);
+      loggers.exists.log(`exists(${path}) result=true source=stat cache=updated-positive`);
       this.logger.logResult('exists', path, true);
       return true;
     } catch (error) {
       if (error instanceof FileNotFoundError) {
         this.existenceCache.set(normalized, { exists: false, ts: Date.now() });
-        loggers.exists.log(`[RS-EXISTS]   → false (stat() threw FileNotFoundError, existenceCache updated)`);
+        loggers.exists.log(`exists(${path}) result=false source=stat error=FileNotFoundError cache=updated-negative`);
         this.logger.logResult('exists', path, false);
         return false;
       }
-      loggers.exists.log(`[RS-EXISTS]   → ERROR: ${error instanceof Error ? error.message : String(error)}`);
+      loggers.exists.log(`exists(${path}) result=error message=${error instanceof Error ? error.message : String(error)}`);
       this.logger.logResult('exists', path, error, false);
       throw error;
     }
@@ -552,26 +570,31 @@ export class RemoteStorageFileSystem extends FileSystem {
     // Never skip based on dir listing alone — it may be stale.
     // If unsure, just send DELETE — 404 is handled as success (idempotent).
     const existCached = this.existenceCache.get(normalized);
-    loggers.delete.log(`[RS-UNLINK] unlink(${path}) backend=${this.backendName} normalized=${normalized} existenceCache → ${existCached ? `exists=${existCached.exists} age=${Date.now() - existCached.ts}ms` : 'MISS'}`);
-    loggers.delete.log(`[RS-UNLINK]   cache state: ${this.dumpCacheState(path)}`);
+    const targetUrl = this.urlFor(path);
+    const cacheDesc = existCached
+      ? `hit exists=${existCached.exists} ageMs=${Date.now() - existCached.ts}`
+      : 'miss';
+    loggers.delete.log(
+      `unlink path=${path} normalized=${normalized} backend=${this.backendName} scope=${this.backendScope} ` +
+      `url=${targetUrl} cache=${cacheDesc} state=${this.dumpCacheState(path)}`,
+    );
     if (existCached && !existCached.exists) {
       if (Date.now() - existCached.ts < RemoteStorageFileSystem.NEGATIVE_CACHE_TTL) {
-        loggers.delete.log(`[RS-UNLINK] unlink(${path}): SKIPPED (existence cache: not found, within TTL)`);
+        loggers.delete.log(`unlink path=${path} result=skipped reason=negative-cache ttlMs=${RemoteStorageFileSystem.NEGATIVE_CACHE_TTL}`);
         this.logger.logResult('unlink', path, 'skipped (existence cache: not found)');
         return;
       }
-      loggers.delete.log(`[RS-UNLINK] unlink(${path}): negative cache expired, proceeding to DELETE`);
+      loggers.delete.log(`unlink path=${path} phase=delete reason=negative-cache-expired`);
     }
 
-    loggers.delete.log(`[RS-UNLINK] unlink(${path}): sending DELETE`);
     try {
       const url = this.buildUrl(path);
       const response = await this.makeRequest(url, { method: 'DELETE' });
-      loggers.delete.log(`[RS-UNLINK] unlink(${path}): DELETE response status=${response.status}`);
+      loggers.delete.log(`unlink path=${path} phase=delete status=${response.status}`);
 
       // 404 on DELETE = file already gone = success (idempotent)
       if (response.status === 404) {
-        loggers.delete.log(`[RS-UNLINK] unlink(${path}): 404 — already deleted, treating as success`);
+        loggers.delete.log(`unlink path=${path} phase=delete status=404 result=already-deleted`);
         this.logger.logResult('unlink', path, '404 — already deleted, treating as success');
         this.removeFromExistenceCache(path);
         const parentPath = getParentPath(path);
@@ -656,7 +679,7 @@ export class RemoteStorageFileSystem extends FileSystem {
             !entryNames.has(dataName);
           if (orphaned) {
             const full = `${path}${name}`;
-            loggers.dir.log(`[RS-READDIR] pruning orphaned mtime sidecar: ${full}`);
+            loggers.dir.log(`pruning orphaned mtime sidecar: ${full}`);
             void this.unlink(full).catch(() => {});
           }
           continue;
@@ -664,7 +687,7 @@ export class RemoteStorageFileSystem extends FileSystem {
         names.push(name);
       }
 
-      loggers.dir.log(`[RS-READDIR] readdir(${path}) backend=${this.backendName}: ${entries.size} entries, returning ${names.length} visible names`);
+      loggers.dir.log(`readdir(${path}) backend=${this.backendName} scope=${this.backendScope}: ${entries.size} entries, returning ${names.length} visible names`);
       this.logger.logResult('readdir', path, `count=${names.length} [${names.join(', ')}]`);
       this.existenceCache.set(normalizePath(path), { exists: true, ts: Date.now() });
       return names;
@@ -1116,8 +1139,8 @@ export class RemoteStorageFileSystem extends FileSystem {
 
     const callerSaysDir = path.endsWith('/');
     const baseName = getBasename(path);
-    loggers.stat.log(`[RS-STAT] stat ENTER(${path}) backend=${this.backendName} baseName=${baseName} callerSaysDir=${callerSaysDir}`);
-    loggers.stat.log(`[RS-STAT]   cache state: ${this.dumpCacheState(path)}`);
+    loggers.stat.log(`stat ENTER(${path}) backend=${this.backendName} scope=${this.backendScope} baseName=${baseName} callerSaysDir=${callerSaysDir}`);
+    loggers.stat.log(`stat(${path}) cacheState=${this.dumpCacheState(path)}`);
 
     // ---- Stage 0: Existence check via directory listing ----
     // Before any GET, check the cached (or freshly fetched) parent
@@ -1134,9 +1157,9 @@ export class RemoteStorageFileSystem extends FileSystem {
       try {
         entries = await this.ensureDirListing(parentDir);
         const listingAge = this.getDirListingAge(parentDir);
-        loggers.stat.log(`[RS-STAT] stat(${path}): ensureDirListing(${parentDir}) → ${entries ? `${entries.size} entries, age=${listingAge}ms` : 'null (dir not found)'}`);
+        loggers.stat.log(`stat(${path}): ensureDirListing(${parentDir}) → ${entries ? `${entries.size} entries, age=${listingAge}ms` : 'null (dir not found)'}`);
       } catch (err) {
-        loggers.stat.log(`[RS-STAT] stat(${path}): ensureDirListing(${parentDir}) FAILED: ${err}`);
+        loggers.stat.log(`stat(${path}): ensureDirListing(${parentDir}) FAILED: ${err}`);
         entries = null;
       }
       if (entries) {
@@ -1145,9 +1168,9 @@ export class RemoteStorageFileSystem extends FileSystem {
         if (cachedEntry) {
           existsViaDir = true;
           isDirViaDir = cachedEntry.isDir;
-          loggers.stat.log(`[RS-STAT] stat(${path}): FOUND in dir listing (isDir=${isDirViaDir}, size=${cachedEntry.size ?? 'undefined'})`);
+          loggers.stat.log(`stat(${path}): FOUND in dir listing (isDir=${isDirViaDir}, size=${cachedEntry.size ?? 'undefined'})`);
         } else {
-          loggers.stat.log(`[RS-STAT] stat(${path}): NOT in dir listing (entries: ${[...entries.keys()].join(', ')})`);
+          loggers.stat.log(`stat(${path}): NOT in dir listing (entries: ${[...entries.keys()].join(', ')})`);
         }
       }
     }
@@ -1164,13 +1187,13 @@ export class RemoteStorageFileSystem extends FileSystem {
       const parentDir = parentPath ? `/${parentPath}/` : '/';
       const listingAge = this.getDirListingAge(parentDir);
       if (listingAge !== null && listingAge < RemoteStorageFileSystem.DIR_LISTING_TTL) {
-        loggers.stat.log(`[RS-STAT] stat(${path}): → FileNotFoundError (not in dir listing, age=${listingAge}ms < ${RemoteStorageFileSystem.DIR_LISTING_TTL}ms)`);
+        loggers.stat.log(`stat(${path}): → FileNotFoundError (not in dir listing, age=${listingAge}ms < ${RemoteStorageFileSystem.DIR_LISTING_TTL}ms)`);
         this.logger.logResult('stat', path, 'FileNotFoundError (not in dir listing)', false);
         throw new FileNotFoundError(path);
       }
       // Listing is stale — file might have been created externally.
       // Fall through to a file GET probe in Stage 2 to verify.
-      loggers.stat.log(`[RS-STAT] stat(${path}): not in STALE dir listing (age=${listingAge}ms >= ${RemoteStorageFileSystem.POSITIVE_CACHE_TTL}ms), falling through to file GET probe`);
+      loggers.stat.log(`stat(${path}): not in STALE dir listing (age=${listingAge}ms >= ${RemoteStorageFileSystem.POSITIVE_CACHE_TTL}ms), falling through to file GET probe`);
     }
 
     // If the caller explicitly passes a trailing slash, they already know
@@ -1193,7 +1216,7 @@ export class RemoteStorageFileSystem extends FileSystem {
       );
       const stale = listingAge === null || listingAge >= RemoteStorageFileSystem.DIR_LISTING_TTL;
       if (stale) {
-        loggers.stat.log(`[RS-STAT] stat(${path}): stale listing — probing file via GET ${this.buildUrl(path)}`);
+        loggers.stat.log(`stat(${path}): stale listing — probing file via GET ${this.buildUrl(path)}`);
         try {
           const fileResp = await this.makeRequest(this.buildUrl(path), { method: 'GET' });
           if (fileResp.ok) {
@@ -1209,7 +1232,7 @@ export class RemoteStorageFileSystem extends FileSystem {
                 const preciseMtime = await this.readMtimeSidecar(path);
                 if (preciseMtime !== undefined) mtime = preciseMtime;
               }
-              loggers.stat.log(`[RS-STAT] stat(${path}): returning via file GET (size=${size}), setting existenceCache=true`);
+              loggers.stat.log(`stat(${path}): returning via file GET (size=${size}), setting existenceCache=true`);
               this.existenceCache.set(normalizePath(path), { exists: true, ts: Date.now() });
               return { ino: 0, mode: 0o100644, uid: 0, gid: 0, size,
                 mtimeMs: mtime, ctimeMs: mtime, atimeMs: mtime, birthtimeMs: mtime, nlink: 1 };
@@ -1217,7 +1240,7 @@ export class RemoteStorageFileSystem extends FileSystem {
           } else if (fileResp.status === 401 || fileResp.status === 403) {
             this.handleHttpError(fileResp, path, 'stat');
           } else if (fileResp.status === 404) {
-            loggers.stat.log(`[RS-STAT] stat(${path}): file GET 404 — confirmed not found, setting existenceCache=false`);
+            loggers.stat.log(`stat(${path}): file GET 404 — confirmed not found, setting existenceCache=false`);
             this.existenceCache.set(normalizePath(path), { exists: false, ts: Date.now() });
             throw new FileNotFoundError(path);
           }
@@ -1233,7 +1256,7 @@ export class RemoteStorageFileSystem extends FileSystem {
     // File confirmed as directory via listing
     if (existsViaDir && isDirViaDir) {
       this.logger.logResult('stat', path, `DIR mode=40755 (via dir listing)`);
-      loggers.stat.log(`[RS-STAT] stat(${path}): returning via dir listing (isDir), setting existenceCache=true`);
+      loggers.stat.log(`stat(${path}): returning via dir listing (isDir), setting existenceCache=true`);
       this.existenceCache.set(normalizePath(path), { exists: true, ts: Date.now() });
       return { ino: 0, mode: 0o040755, uid: 0, gid: 0, size: 0,
         mtimeMs: Date.now(), ctimeMs: Date.now(), atimeMs: Date.now(), birthtimeMs: Date.now(), nlink: 1 };
@@ -1257,7 +1280,7 @@ export class RemoteStorageFileSystem extends FileSystem {
       }
 
       this.logger.logResult('stat', path, `FILE mode=100644 (via dir listing, size=${size})`);
-      loggers.stat.log(`[RS-STAT] stat(${path}): returning via dir listing (file, size=${size}), setting existenceCache=true`);
+      loggers.stat.log(`stat(${path}): returning via dir listing (file, size=${size}), setting existenceCache=true`);
       this.existenceCache.set(normalizePath(path), { exists: true, ts: Date.now() });
       return { ino: 0, mode: 0o100644, uid: 0, gid: 0, size,
         mtimeMs: mtime, ctimeMs: mtime, atimeMs: mtime, birthtimeMs: mtime, nlink: 1 };
@@ -1267,18 +1290,18 @@ export class RemoteStorageFileSystem extends FileSystem {
     // fall back to directory probe (trailing slash GET) as last resort.
     const dirPath = path.endsWith('/') ? path : path + '/';
     const dirUrl = this.buildUrl(dirPath);
-    loggers.stat.log(`[RS-STAT] stat(${path}): trying dir probe GET ${dirUrl}`);
+    loggers.stat.log(`stat(${path}): trying dir probe GET ${dirUrl}`);
     try {
       const response = await this.makeRequest(dirUrl, {
         method: 'GET',
         headers: { 'Accept': 'application/ld+json' },
       });
-      loggers.stat.log(`[RS-STAT] stat(${path}): dir probe response status=${response.status}`);
+      loggers.stat.log(`stat(${path}): dir probe response status=${response.status}`);
       if (response.ok) {
         const contentType = response.headers.get('content-type') || '';
         if (contentType.includes('application/ld+json') || contentType.includes('text/html')) {
           this.logger.logResult('stat', path, `DIR mode=40755 (via dir probe)`);
-          loggers.stat.log(`[RS-STAT] stat(${path}): returning via dir probe, setting existenceCache=true`);
+          loggers.stat.log(`stat(${path}): returning via dir probe, setting existenceCache=true`);
           this.existenceCache.set(normalizePath(path), { exists: true, ts: Date.now() });
           return { ino: 0, mode: 0o040755, uid: 0, gid: 0, size: 0,
             mtimeMs: Date.now(), ctimeMs: Date.now(), atimeMs: Date.now(), birthtimeMs: Date.now(), nlink: 1 };
@@ -1294,7 +1317,7 @@ export class RemoteStorageFileSystem extends FileSystem {
     }
 
     this.logger.logResult('stat', path, 'FileNotFoundError', false);
-    loggers.stat.log(`[RS-STAT] stat(${path}): → FileNotFoundError (all paths exhausted)`);
+    loggers.stat.log(`stat(${path}): → FileNotFoundError (all paths exhausted)`);
     throw new FileNotFoundError(path);
   }
 
@@ -1641,17 +1664,17 @@ export class RemoteStorageFileSystem extends FileSystem {
     const key = normalizePath(dirPath);
     const cached = this.dirListingCache.get(key);
     if (!cached) {
-      loggers.dir.log(`[RS-TTL] getCachedDirListing(${dirPath}) key=${key}: CACHE MISS (no entry)`);
+      loggers.dir.log(`getCachedDirListing(${dirPath}) key=${key}: CACHE MISS (no entry)`);
       return null;
     }
     const age = Date.now() - cached.ts;
     const ttl = RemoteStorageFileSystem.DIR_LISTING_TTL;
     if (age >= ttl) {
-      loggers.dir.log(`[RS-TTL] getCachedDirListing(${dirPath}) key=${key}: EXPIRED (age=${age}ms >= TTL=${ttl}ms, ts=${cached.ts}, now=${Date.now()}) → deleting cache entry, will trigger network fetch`);
+      loggers.dir.log(`getCachedDirListing(${dirPath}) key=${key}: EXPIRED (age=${age}ms >= TTL=${ttl}ms, ts=${cached.ts}, now=${Date.now()}) → deleting cache entry, will trigger network fetch`);
       this.dirListingCache.delete(key); // long-TTL fallback expiry
       return null;
     }
-    loggers.dir.log(`[RS-TTL] getCachedDirListing(${dirPath}) key=${key}: FRESH (age=${age}ms < TTL=${ttl}ms, ts=${cached.ts}, now=${Date.now()}) → returning ${cached.entries.size} entries`);
+    loggers.dir.log(`getCachedDirListing(${dirPath}) key=${key}: FRESH (age=${age}ms < TTL=${ttl}ms, ts=${cached.ts}, now=${Date.now()}) → returning ${cached.entries.size} entries`);
     return cached.entries;
   }
 
@@ -1704,14 +1727,14 @@ export class RemoteStorageFileSystem extends FileSystem {
     //    When basePath is set, '/' already maps to basePath via buildUrl().
     const normalized = normalizePath(dirPath);
     if (!normalized && !this.config.basePath && this.syncRootPath !== '/') {
-      loggers.dir.log(`[RS-DIR] ensureDirListing('${dirPath}') → redirect to syncRootPath '${this.syncRootPath}'`);
+      loggers.dir.log(`ensureDirListing('${dirPath}') → redirect to syncRootPath '${this.syncRootPath}'`);
       return this.ensureDirListing(this.syncRootPath);
     }
 
     // 1. Check cache first
     const cached = this.getCachedDirListing(dirPath);
     if (cached) {
-      loggers.dir.log(`[RS-DIR] ensureDirListing(${dirPath}) backend=${this.backendName}: cache HIT (${cached.size} entries)`);
+      loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: cache HIT (${cached.size} entries)`);
       return cached;
     }
 
@@ -1734,20 +1757,20 @@ export class RemoteStorageFileSystem extends FileSystem {
         const entry = parentListing.get(baseName);
         if (entry && !entry.isDir) {
           // Parent listing says this path is a file, not a directory.
-          loggers.dir.log(`[RS-DIR] ensureDirListing(${dirPath}) backend=${this.backendName}: parent listing says "${baseName}" is a file (isDir=false), skipping fetch`);
+          loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: parent listing says "${baseName}" is a file (isDir=false), skipping fetch`);
           return null;
         }
         if (!entry) {
           // Parent listing exists but doesn't contain this entry — directory doesn't exist.
-          loggers.dir.log(`[RS-DIR] ensureDirListing(${dirPath}) backend=${this.backendName}: "${baseName}" not in parent listing, skipping fetch`);
+          loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: "${baseName}" not in parent listing, skipping fetch`);
           return null;
         }
         // entry exists and isDir=true — proceed to fetch the directory listing
-        loggers.dir.log(`[RS-DIR] ensureDirListing(${dirPath}) backend=${this.backendName}: parent listing confirms "${baseName}" is a directory, proceeding to fetch`);
+        loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: parent listing confirms "${baseName}" is a directory, proceeding to fetch`);
       }
       // If parentListing is null (parent doesn't exist), this directory can't exist either.
       if (parentListing === null) {
-        loggers.dir.log(`[RS-DIR] ensureDirListing(${dirPath}) backend=${this.backendName}: parent directory "${parentDir}" does not exist, skipping fetch`);
+        loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: parent directory "${parentDir}" does not exist, skipping fetch`);
         return null;
       }
     }
@@ -1759,19 +1782,19 @@ export class RemoteStorageFileSystem extends FileSystem {
     // Check if we had a previous ETag for this directory (from the deleted/expired cache entry)
     // This helps understand whether a conditional request could have been used.
     const previousEtag = this.getCachedDirEtag(normalized);
-    loggers.dir.log(`[RS-DIR] ensureDirListing(${dirPath}) backend=${this.backendName}: CACHE MISS (expired or not cached), fetching ${dirUrl} — previousEtag=${previousEtag ?? 'null'}`);
-    loggers.sync.log(`[RS-SYNC] ensureDirListing NETWORK REQUEST: ${dirUrl} (dirPath=${dirPath}, previousEtag=${previousEtag ?? 'null'})`);
+    loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: CACHE MISS (expired or not cached), fetching ${dirUrl} — previousEtag=${previousEtag ?? 'null'}`);
+    loggers.sync.log(`ensureDirListing NETWORK REQUEST: ${dirUrl} (dirPath=${dirPath}, previousEtag=${previousEtag ?? 'null'})`);
 
     const response = await this.makeRequest(dirUrl, {
       method: 'GET',
       headers: { 'Accept': 'application/ld+json' },
     });
 
-    loggers.dir.log(`[RS-DIR] ensureDirListing(${dirPath}) backend=${this.backendName}: network response status=${response.status} etag=${response.headers.get('ETag') ?? 'null'}`);
+    loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: network response status=${response.status} etag=${response.headers.get('ETag') ?? 'null'}`);
 
     if (!response.ok) {
       if (response.status === 404) {
-        loggers.dir.log(`[RS-DIR] ensureDirListing(${dirPath}) backend=${this.backendName}: 404 — directory not found`);
+        loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: 404 — directory not found`);
         return null;
       }
       this.handleHttpError(response, normalized, 'ensureDirListing');
@@ -1829,7 +1852,7 @@ export class RemoteStorageFileSystem extends FileSystem {
     // 5. Cache and return
     this.cacheDirListing(normalized, entries, response.headers.get('ETag'));
     const result = this.getCachedDirListing(normalized);
-    loggers.dir.log(`[RS-DIR] ensureDirListing(${dirPath}) backend=${this.backendName}: fetched and cached ${entries.length} entries (etag=${response.headers.get('ETag') ?? 'null'})`);
+    loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: fetched and cached ${entries.length} entries (etag=${response.headers.get('ETag') ?? 'null'})`);
     return result;
   }
 
@@ -1849,16 +1872,16 @@ export class RemoteStorageFileSystem extends FileSystem {
     const key = normalizePath(parentDir);
     const cached = this.dirListingCache.get(key);
     if (!cached) {
-      loggers.dir.log(`[RS-PATCH] patchDirListingEntry(${parentDir}, ${name}, ${entry ? 'add' : 'delete'}) backend=${this.backendName}: dir NOT in cache, nothing to patch`);
+      loggers.dir.log(`patchDirListingEntry(${parentDir}, ${name}, ${entry ? 'add' : 'delete'}) backend=${this.backendName} scope=${this.backendScope}: dir NOT in cache, nothing to patch`);
       return; // nothing cached for this dir; will be fetched on demand
     }
     if (entry === null) {
       const had = cached.entries.has(name);
       cached.entries.delete(name);
-      loggers.dir.log(`[RS-PATCH] patchDirListingEntry(${parentDir}, ${name}, DELETE) backend=${this.backendName}: hadEntry=${had}, remaining entries=[${[...cached.entries.keys()].join(',')}], scheduling save`);
+      loggers.dir.log(`patchDirListingEntry(${parentDir}, ${name}, DELETE) backend=${this.backendName} scope=${this.backendScope}: hadEntry=${had}, remaining entries=[${[...cached.entries.keys()].join(',')}], scheduling save`);
     } else {
       cached.entries.set(name, entry);
-      loggers.dir.log(`[RS-PATCH] patchDirListingEntry(${parentDir}, ${name}, ADD) backend=${this.backendName}: entries now=[${[...cached.entries.keys()].join(',')}], scheduling save`);
+      loggers.dir.log(`patchDirListingEntry(${parentDir}, ${name}, ADD) backend=${this.backendName} scope=${this.backendScope}: entries now=[${[...cached.entries.keys()].join(',')}], scheduling save`);
     }
     cached.ts = Date.now();
     this.scheduleSave();
@@ -1877,7 +1900,7 @@ export class RemoteStorageFileSystem extends FileSystem {
           const data = blob[this.cacheNamespace];
           if (data && typeof data === 'object') {
             const parsed = data as Record<string, { etag: string | null; ts: number; entries: Record<string, DirEntry> }>;
-            loggers.cache.log(`[RS-CACHE-LOAD] backend=${this.backendName} loading persisted dirListingCache from storage...`);
+            loggers.cache.log(`backend=${this.backendName} scope=${this.backendScope} loading persisted dirListingCache from storage...`);
             const now = Date.now();
             for (const [k, v] of Object.entries(parsed)) {
               const m = new Map<string, DirEntry>();
@@ -1891,16 +1914,16 @@ export class RemoteStorageFileSystem extends FileSystem {
               // to check for updates.
               this.dirListingCache.set(k, { etag: v.etag, ts: v.ts, entries: m });
               const age = now - v.ts;
-              loggers.cache.log(`[RS-CACHE-LOAD]   restored dir[${k}]: ${m.size} entries=[${[...m.keys()].join(',')}] originalAge=${age}ms (ts preserved) etag=${v.etag ?? 'null'}`);
+              loggers.cache.log(`restored dir=${k} entries=${m.size} names=[${[...m.keys()].join(',')}] originalAgeMs=${age} etag=${v.etag ?? 'null'}`);
             }
             this.logger.logResult('cache', 'load', `restored ${this.dirListingCache.size} dirs`);
-            loggers.cache.log(`[RS-CACHE-LOAD] backend=${this.backendName} total ${this.dirListingCache.size} dirs restored`);
+            loggers.cache.log(`backend=${this.backendName} scope=${this.backendScope} total ${this.dirListingCache.size} dirs restored`);
           } else {
-            loggers.cache.log(`[RS-CACHE-LOAD] backend=${this.backendName} no persisted cache data found`);
+            loggers.cache.log(`backend=${this.backendName} scope=${this.backendScope} no persisted cache data found`);
           }
         } catch (err) {
           this.logger.logResult('cache', 'load', err, false);
-          loggers.cache.log(`[RS-CACHE-LOAD] backend=${this.backendName} FAILED to load: ${err}`);
+          loggers.cache.log(`backend=${this.backendName} scope=${this.backendScope} FAILED to load: ${err}`);
         }
       })();
     }
@@ -1913,10 +1936,10 @@ export class RemoteStorageFileSystem extends FileSystem {
   private scheduleSave(): void {
     if (!this.persistCache || !this.storage) return;
     if (this.saveTimer) {
-      loggers.cache.log(`[RS-CACHE-SAVE] scheduleSave backend=${this.backendName}: timer already pending (debounce), skipping`);
+      loggers.cache.log(`scheduleSave backend=${this.backendName} scope=${this.backendScope}: timer already pending (debounce), skipping`);
       return; // already scheduled
     }
-    loggers.cache.log(`[RS-CACHE-SAVE] scheduleSave backend=${this.backendName}: scheduling flushSave in 500ms`);
+    loggers.cache.log(`scheduleSave backend=${this.backendName} scope=${this.backendScope}: scheduling flushSave in 500ms`);
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
       void this.flushSave();
@@ -1932,7 +1955,7 @@ export class RemoteStorageFileSystem extends FileSystem {
     if (this.saveTimer) {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
-      loggers.cache.log(`[RS-CACHE-SAVE] flushSaveNow backend=${this.backendName}: cancelled pending debounce timer`);
+      loggers.cache.log(`flushSaveNow backend=${this.backendName} scope=${this.backendScope}: cancelled pending debounce timer`);
     }
     await this.flushSave();
   }
@@ -1951,10 +1974,10 @@ export class RemoteStorageFileSystem extends FileSystem {
       blob[this.cacheNamespace] = out;
       await this.storage!.save(blob);
       const dirSummary = Object.entries(out).map(([k, v]) => `${k}:[${Object.keys(v.entries).join(',')}]`).join(' ');
-      loggers.cache.log(`[RS-CACHE-SAVE] flushSave backend=${this.backendName}: persisted ${this.dirListingCache.size} dirs — ${dirSummary}`);
+      loggers.cache.log(`flushSave backend=${this.backendName} scope=${this.backendScope}: persisted ${this.dirListingCache.size} dirs — ${dirSummary}`);
       this.logger.logResult('cache', 'save', `persisted ${this.dirListingCache.size} dirs`);
     } catch (err) {
-      loggers.cache.log(`[RS-CACHE-SAVE] flushSave backend=${this.backendName}: FAILED: ${err}`);
+      loggers.cache.log(`flushSave backend=${this.backendName} scope=${this.backendScope}: FAILED: ${err}`);
       this.logger.logResult('cache', 'save', err, false);
     }
   }
@@ -2143,7 +2166,7 @@ export class RemoteStorageFileSystem extends FileSystem {
    * skipping the expensive full tree walk.
    */
   async shouldSync(): Promise<boolean> {
-    loggers.sync.log(`[RS-SYNC] shouldSync() called (snapshot=${this.snapshot === null ? 'null' : `${this.snapshot.size} entries`}, rootEtag=${this.rootEtag ?? 'null'})`);
+    loggers.sync.log(`shouldSync() called (snapshot=${this.snapshot === null ? 'null' : `${this.snapshot.size} entries`}, rootEtag=${this.rootEtag ?? 'null'})`);
     this.logger.log('shouldSync', '(snapshot check)');
 
     // First call — try restoring from IndexedDB before building from scratch
@@ -2151,13 +2174,13 @@ export class RemoteStorageFileSystem extends FileSystem {
       // Attempt to restore snapshot from IndexedDB
       await this.loadSnapshotFromIDB();
       const snap = this.snapshot as Map<string, string> | null;
-      loggers.sync.log(`[RS-SYNC] shouldSync: after IDB restore → snapshot=${snap === null ? 'null' : `${snap.size} entries`}, rootEtag=${this.rootEtag ?? 'null'}`);
+      loggers.sync.log(`shouldSync: after IDB restore → snapshot=${snap === null ? 'null' : `${snap.size} entries`}, rootEtag=${this.rootEtag ?? 'null'}`);
 
       if (this.snapshot !== null && this.rootEtag !== null) {
         // Snapshot restored — check if root ETag is still the same
-        loggers.sync.log(`[RS-SYNC] shouldSync: snapshot restored, fetching current root ETag to compare with stored rootEtag='${this.rootEtag}'`);
+        loggers.sync.log(`shouldSync: snapshot restored, fetching current root ETag to compare with stored rootEtag='${this.rootEtag}'`);
         const currentRootEtag = await this.fetchRootEtag();
-        loggers.sync.log(`[RS-SYNC] shouldSync: currentRootEtag='${currentRootEtag ?? 'null'}' vs stored rootEtag='${this.rootEtag}' → ${currentRootEtag === this.rootEtag ? 'SAME (no sync)' : 'DIFFERENT (will sync)'}`);
+        loggers.sync.log(`shouldSync: currentRootEtag='${currentRootEtag ?? 'null'}' vs stored rootEtag='${this.rootEtag}' → ${currentRootEtag === this.rootEtag ? 'SAME (no sync)' : 'DIFFERENT (will sync)'}`);
         if (currentRootEtag !== null && currentRootEtag === this.rootEtag) {
           this.logger.logResult('shouldSync', '', 'false (snapshot restored from IDB, root ETag unchanged)');
           return false;
@@ -2169,30 +2192,30 @@ export class RemoteStorageFileSystem extends FileSystem {
       }
 
       // No persisted snapshot — build one from scratch and signal full sync
-      loggers.sync.log(`[RS-SYNC] shouldSync: no persisted snapshot, building from scratch`);
+      loggers.sync.log(`shouldSync: no persisted snapshot, building from scratch`);
       await this.buildSnapshot();
       this.logger.logResult('shouldSync', '', 'true (first call, baseline built)');
       return true;
     }
 
     // Quick check: GET root folder listing and compare ETag
-    loggers.sync.log(`[RS-SYNC] shouldSync: existing snapshot (${this.snapshot.size} entries), fetching current root ETag...`);
+    loggers.sync.log(`shouldSync: existing snapshot (${this.snapshot.size} entries), fetching current root ETag...`);
     const currentRootEtag = await this.fetchRootEtag();
     if (currentRootEtag === null) {
       // Couldn't fetch root ETag — err on the side of syncing
-      loggers.sync.log(`[RS-SYNC] shouldSync: currentRootEtag=null (unavailable) → returning true (sync)`);
+      loggers.sync.log(`shouldSync: currentRootEtag=null (unavailable) → returning true (sync)`);
       this.logger.logResult('shouldSync', '', 'true (root ETag unavailable)');
       return true;
     }
 
-    loggers.sync.log(`[RS-SYNC] shouldSync: currentRootEtag='${currentRootEtag}' vs stored rootEtag='${this.rootEtag}' → ${currentRootEtag === this.rootEtag ? 'SAME (no sync)' : 'DIFFERENT (will sync)'}`);
+    loggers.sync.log(`shouldSync: currentRootEtag='${currentRootEtag}' vs stored rootEtag='${this.rootEtag}' → ${currentRootEtag === this.rootEtag ? 'SAME (no sync)' : 'DIFFERENT (will sync)'}`);
     if (currentRootEtag === this.rootEtag) {
       this.logger.logResult('shouldSync', '', 'false (root ETag unchanged)');
       return false;
     }
 
     // Root ETag changed — rebuild snapshot (with subtree pruning) and sync
-    loggers.sync.log(`[RS-SYNC] shouldSync: root ETag changed, rebuilding snapshot...`);
+    loggers.sync.log(`shouldSync: root ETag changed, rebuilding snapshot...`);
     await this.buildSnapshot();
     this.logger.logResult('shouldSync', '', 'true (root ETag changed)');
     return true;
@@ -2212,7 +2235,7 @@ export class RemoteStorageFileSystem extends FileSystem {
     // Reuse ensureDirListing so we only ever issue a GET (not HEAD, which is
     // not reliably supported by RemoteStorage servers). ensureDirListing
     // caches the directory list and its own ETag, which we return here.
-    loggers.sync.log(`[RS-SYNC] fetchRootEtag() called for syncRootPath='${this.syncRootPath}'`);
+    loggers.sync.log(`fetchRootEtag() called for syncRootPath='${this.syncRootPath}'`);
     // Check cache state BEFORE calling ensureDirListing, so we can see whether
     // the ETag will come from cache or from a fresh network request.
     const cacheKey = normalizePath(this.syncRootPath);
@@ -2220,9 +2243,9 @@ export class RemoteStorageFileSystem extends FileSystem {
     if (preCached) {
       const age = Date.now() - preCached.ts;
       const expired = age >= RemoteStorageFileSystem.DIR_LISTING_TTL;
-      loggers.sync.log(`[RS-SYNC] fetchRootEtag: cache BEFORE ensureDirListing → key=${cacheKey} age=${age}ms TTL=${RemoteStorageFileSystem.DIR_LISTING_TTL}ms expired=${expired} etag=${preCached.etag ?? 'null'}`);
+      loggers.sync.log(`fetchRootEtag: cache BEFORE ensureDirListing → key=${cacheKey} age=${age}ms TTL=${RemoteStorageFileSystem.DIR_LISTING_TTL}ms expired=${expired} etag=${preCached.etag ?? 'null'}`);
     } else {
-      loggers.sync.log(`[RS-SYNC] fetchRootEtag: cache BEFORE ensureDirListing → key=${cacheKey} NOT IN CACHE (will trigger network fetch)`);
+      loggers.sync.log(`fetchRootEtag: cache BEFORE ensureDirListing → key=${cacheKey} NOT IN CACHE (will trigger network fetch)`);
     }
     try {
       await this.ensureDirListing(this.syncRootPath);
@@ -2231,12 +2254,12 @@ export class RemoteStorageFileSystem extends FileSystem {
       const postCached = this.dirListingCache.get(cacheKey);
       if (postCached && preCached) {
         const wasRefreshed = postCached.ts !== preCached.ts;
-        loggers.sync.log(`[RS-SYNC] fetchRootEtag: cache AFTER ensureDirListing → ts_changed=${wasRefreshed} (pre=${preCached.ts} post=${postCached.ts}) → ${wasRefreshed ? 'NETWORK FETCH occurred' : 'CACHE HIT (no network request)'}`);
+        loggers.sync.log(`fetchRootEtag: cache AFTER ensureDirListing → ts_changed=${wasRefreshed} (pre=${preCached.ts} post=${postCached.ts}) → ${wasRefreshed ? 'NETWORK FETCH occurred' : 'CACHE HIT (no network request)'}`);
       }
-      loggers.sync.log(`[RS-SYNC] fetchRootEtag: returning etag=${etag ?? 'null'}`);
+      loggers.sync.log(`fetchRootEtag: returning etag=${etag ?? 'null'}`);
       return etag;
     } catch (e) {
-      loggers.sync.log(`[RS-SYNC] fetchRootEtag: FAILED: ${e}`);
+      loggers.sync.log(`fetchRootEtag: FAILED: ${e}`);
       this.logger.log('fetchRootEtag', this.syncRootPath, { error: String(e) });
       return null;
     }
@@ -2386,7 +2409,7 @@ export class RemoteStorageFileSystem extends FileSystem {
         // sidecarToDataPath()'s `.note.json`.
         if (isMetadataSidecarToDelete(item.name)) {
           // Per request: delete ALL of them unconditionally (not only orphans).
-          loggers.dir.log(`[RS-SNAPSHOT] deleting stale dotfile: ${itemPath}`);
+          loggers.dir.log(`deleting stale dotfile: ${itemPath}`);
           void this.unlink(itemPath).catch(() => {});
           continue;
         }
@@ -2400,7 +2423,7 @@ export class RemoteStorageFileSystem extends FileSystem {
             !dataName ||
             !itemNames.has(dataName);
           if (orphaned) {
-            loggers.dir.log(`[RS-SNAPSHOT] pruning orphaned mtime sidecar: ${itemPath}`);
+            loggers.dir.log(`pruning orphaned mtime sidecar: ${itemPath}`);
             void this.unlink(itemPath).catch(() => {});
           }
           continue;

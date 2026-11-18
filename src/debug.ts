@@ -109,12 +109,17 @@ const methodToArea: Record<string, LoggerArea> = {
  * Create a backward-compatible logger bound to a specific backend name.
  * Calls are routed to the appropriate sub-function area logger based on
  * the method name.
+ *
+ * `scope` is the connection's mount-point prefix (`basePath`, `/` when unset).
+ * It is part of every line because the Fs-relative `path` alone is ambiguous:
+ * `buildUrl()` prepends the basePath, so the same path maps to different remote
+ * objects under different scopes.
  */
-export function createLogger(backendName: string) {
+export function createLogger(backendName: string, scope: string = '/') {
   const log = (method: string, path: string, detail?: Record<string, unknown>) => {
     const area = methodToArea[method] ?? 'meta';
     const logger: Logger = loggers[area];
-    const parts = [`[RS:${backendName}] ${method} path=${path}`];
+    const parts = [`${method} path=${path} backend=${backendName} scope=${scope}`];
     if (detail) {
       for (const [k, v] of Object.entries(detail)) {
         parts.push(`${k}=${truncate(v)}`);
@@ -127,7 +132,7 @@ export function createLogger(backendName: string) {
     const area = methodToArea[method] ?? 'meta';
     const logger: Logger = loggers[area];
     const status = ok ? 'OK' : 'ERR';
-    logger.log(`[RS:${backendName}] ${method} path=${path} → ${status} ${truncate(result)}`);
+    logger.log(`${method} path=${path} backend=${backendName} scope=${scope} → ${status} ${truncate(result)}`);
   };
 
   return { log, logResult };

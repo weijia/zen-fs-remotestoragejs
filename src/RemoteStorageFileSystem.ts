@@ -1158,13 +1158,25 @@ export class RemoteStorageFileSystem extends FileSystem {
     loggers.stat.log(`stat ENTER(${path}) backend=${this.backendName} scope=${this.backendScope} baseName=${baseName} callerSaysDir=${callerSaysDir}`);
     loggers.stat.log(`stat(${path}) cacheState=${this.dumpCacheState(path)}`);
 
-    // ---- Stage 0: Existence check via directory listing ----
-    // Before any GET, check the cached (or freshly fetched) parent
-    // directory listing. If the file isn't there, it doesn't exist —
-    // no need to waste a network request.
+    // ---- Existence is resolved EXCLUSIVELY from the parent listing ----
+    //
+    // A trailing-slash GET is not a valid existence probe: RemoteStorage
+    // servers (5apps included) answer `200` with an empty JSON-LD listing for
+    // *any* nonexistent directory path. Accepting that as "empty directory"
+    // makes stat()/exists() report a directory for paths that never existed,
+    // which makes tombstone purging retry forever (purge → rmdir → exists()
+    // still true → tombstone kept → same probes on every connect).
+    //
+    // The parent listing is the only trustworthy source:
+    //   - entry present  → file or directory, with size/Last-Modified metadata
+    //   - resolved, entry absent, listing fresh → genuinely not found
+    //   - resolved, entry absent, listing stale → refresh the parent listing
+    //     once (conditional GET, 304 when unchanged) and decide. One request
+    //     revalidates every sibling, which is both cheaper and more reliable
+    //     than probing this single path.
+    //   - parent directory missing → this path cannot exist
     let existsViaDir = false;
     let isDirViaDir = false;
-    let dirListingAvailable = false;
     let cachedEntry: DirEntry | undefined;
     if (baseName) {
       const parentPath = getParentPath(path);
@@ -1173,100 +1185,72 @@ export class RemoteStorageFileSystem extends FileSystem {
       try {
         entries = await this.ensureDirListing(parentDir);
         const listingAge = this.getDirListingAge(parentDir);
-        loggers.stat.log(`stat(${path}): ensureDirListing(${parentDir}) → ${entries ? `${entries.size} entries, age=${listingAge}ms` : 'null (dir not found)'}`);
+        loggers.stat.log(`stat(${path}): ensureDirListing(${parentDir}) → ${entries ? `${entries.size} entries, age=${listingAge}ms` : 'null (parent dir not found)'}`);
       } catch (err) {
+        // Cannot decide from the listing — surface the real failure instead of
+        // pretending the path is missing.
         loggers.stat.log(`stat(${path}): ensureDirListing(${parentDir}) FAILED: ${err}`);
-        entries = null;
-      }
-      if (entries) {
-        dirListingAvailable = true;
-        cachedEntry = entries.get(baseName);
-        if (cachedEntry) {
-          existsViaDir = true;
-          isDirViaDir = cachedEntry.isDir;
-          loggers.stat.log(`stat(${path}): FOUND in dir listing (isDir=${isDirViaDir}, size=${cachedEntry.size ?? 'undefined'})`);
-        } else {
-          loggers.stat.log(`stat(${path}): NOT in dir listing (entries: ${[...entries.keys()].join(', ')})`);
+        if (err instanceof AuthenticationError || err instanceof PermissionDeniedError || err instanceof RemoteStorageError) {
+          throw err;
         }
+        throw new RemoteStorageError(
+          `Failed to stat ${path}: could not read parent directory ${parentDir}: ${err instanceof Error ? err.message : String(err)}`,
+        );
       }
-    }
 
-    // If parent directory was successfully listed but file is NOT in it,
-    // we need to decide: is the listing fresh enough to trust?
-    //
-    // Trust the listing up to DIR_LISTING_TTL (5 min). If the listing is
-    // still within its TTL, a "not in listing" result means the file
-    // genuinely doesn't exist — no file GET needed. Only when the listing
-    // has fully expired do we fall through to a file GET verification.
-    if (dirListingAvailable && !existsViaDir && !callerSaysDir) {
-      const parentPath = getParentPath(path);
-      const parentDir = parentPath ? `/${parentPath}/` : '/';
-      const listingAge = this.getDirListingAge(parentDir);
-      if (listingAge !== null && listingAge < RemoteStorageFileSystem.DIR_LISTING_TTL) {
-        loggers.stat.log(`stat(${path}): → FileNotFoundError (not in dir listing, age=${listingAge}ms < ${RemoteStorageFileSystem.DIR_LISTING_TTL}ms)`);
-        this.logger.logResult('stat', path, 'FileNotFoundError (not in dir listing)', false);
+      if (entries === null) {
+        loggers.stat.log(`stat(${path}): parent directory "${parentDir}" does not exist → FileNotFoundError`);
+        this.existenceCache.set(normalizePath(path), { exists: false, ts: Date.now() });
+        this.logger.logResult('stat', path, 'FileNotFoundError (parent dir missing)', false);
         throw new FileNotFoundError(path);
       }
-      // Listing is stale — file might have been created externally.
-      // Fall through to a file GET probe in Stage 2 to verify.
-      loggers.stat.log(`stat(${path}): not in STALE dir listing (age=${listingAge}ms >= ${RemoteStorageFileSystem.POSITIVE_CACHE_TTL}ms), falling through to file GET probe`);
-    }
 
-    // If the caller explicitly passes a trailing slash, they already know
-    // it's a directory — skip the file probe entirely.
-    //
-    // We never use HEAD: RemoteStorage servers are not required to support
-    // it. Instead, everything is resolved via GET — either from the cached
-    // directory listing (preferred) or a trailing-slash GET directory probe
-    // (Stage 2). When the listing is stale and the file isn't in it, we fall
-    // through to a GET of the file itself (see below) rather than HEAD.
+      cachedEntry = entries.get(baseName);
 
-    // ---- Stage 2: Return stat from directory listing, file GET, or dir probe ----
-    //
-    // When the dir listing was stale and the file wasn't found in it, probe
-    // the file directly via GET (NOT HEAD). This reliably detects a file
-    // that was created externally after our cached listing went stale.
-    if (dirListingAvailable && !existsViaDir && !callerSaysDir) {
-      const listingAge = this.getDirListingAge(
-        getParentPath(path) ? `/${getParentPath(path)}/` : '/',
-      );
-      const stale = listingAge === null || listingAge >= RemoteStorageFileSystem.DIR_LISTING_TTL;
-      if (stale) {
-        loggers.stat.log(`stat(${path}): stale listing — probing file via GET ${this.buildUrl(path)}`);
-        try {
-          const fileResp = await this.makeRequest(this.buildUrl(path), { method: 'GET' });
-          if (fileResp.ok) {
-            const contentType = fileResp.headers.get('content-type') || '';
-            // A directory URL with trailing slash returns JSON-LD/HTML; a real
-            // file returns other content types — treat non-dir as a file hit.
-            if (!contentType.includes('application/ld+json') && !contentType.includes('text/html')) {
-              const contentLength = fileResp.headers.get('content-length');
-              const lastModified = fileResp.headers.get('last-modified');
-              const size = contentLength ? parseInt(contentLength, 10) : 0;
-              let mtime = lastModified ? new Date(lastModified).getTime() : Date.now();
-              if (this.usePreciseMtime) {
-                const preciseMtime = await this.readMtimeSidecar(path);
-                if (preciseMtime !== undefined) mtime = preciseMtime;
-              }
-              loggers.stat.log(`stat(${path}): returning via file GET (size=${size}), setting existenceCache=true`);
-              this.existenceCache.set(normalizePath(path), { exists: true, ts: Date.now() });
-              return { ino: 0, mode: 0o100644, uid: 0, gid: 0, size,
-                mtimeMs: mtime, ctimeMs: mtime, atimeMs: mtime, birthtimeMs: mtime, nlink: 1 };
-            }
-          } else if (fileResp.status === 401 || fileResp.status === 403) {
-            this.handleHttpError(fileResp, path, 'stat');
-          } else if (fileResp.status === 404) {
-            loggers.stat.log(`stat(${path}): file GET 404 — confirmed not found, setting existenceCache=false`);
+      if (!cachedEntry) {
+        const listingAge = this.getDirListingAge(parentDir);
+        if (listingAge === null || listingAge >= RemoteStorageFileSystem.DIR_LISTING_TTL) {
+          // Stale listing — the entry may have been created externally since.
+          loggers.stat.log(`stat(${path}): not in stale listing (age=${listingAge}ms), refreshing ${parentDir} once`);
+          const refreshed = await this.fetchDirListing(parentDir, { quiet: true });
+          cachedEntry = refreshed?.entries.get(baseName);
+          if (!refreshed) {
+            loggers.stat.log(`stat(${path}): parent directory vanished during refresh → FileNotFoundError`);
             this.existenceCache.set(normalizePath(path), { exists: false, ts: Date.now() });
+            this.logger.logResult('stat', path, 'FileNotFoundError (parent dir missing)', false);
             throw new FileNotFoundError(path);
           }
-        } catch (error) {
-          if (error instanceof AuthenticationError || error instanceof PermissionDeniedError) throw error;
-          if (error instanceof FileNotFoundError) throw error;
-          // network/other error → fall through to dir probe below
+          if (!cachedEntry) {
+            loggers.stat.log(`stat(${path}): still absent after refreshing ${parentDir} → FileNotFoundError`);
+            this.existenceCache.set(normalizePath(path), { exists: false, ts: Date.now() });
+            this.logger.logResult('stat', path, 'FileNotFoundError (not in dir listing)', false);
+            throw new FileNotFoundError(path);
+          }
+          loggers.stat.log(`stat(${path}): found after refreshing ${parentDir}`);
+        } else {
+          loggers.stat.log(`stat(${path}): → FileNotFoundError (not in dir listing, age=${listingAge}ms < ${RemoteStorageFileSystem.DIR_LISTING_TTL}ms)`);
+          this.existenceCache.set(normalizePath(path), { exists: false, ts: Date.now() });
+          this.logger.logResult('stat', path, 'FileNotFoundError (not in dir listing)', false);
+          throw new FileNotFoundError(path);
         }
       }
+
+      existsViaDir = true;
+      isDirViaDir = cachedEntry.isDir;
+      loggers.stat.log(`stat(${path}): FOUND in dir listing (isDir=${isDirViaDir}, size=${cachedEntry.size ?? 'undefined'})`);
+
+      if (callerSaysDir && !isDirViaDir) {
+        loggers.stat.log(`stat(${path}): trailing slash but listing says file → FileNotFoundError`);
+        this.logger.logResult('stat', path, 'FileNotFoundError (trailing slash on a file)', false);
+        throw new FileNotFoundError(path);
+      }
     }
+
+    // ---- Resolve the stat from the listing entry (no per-path network probe) ----
+    //
+    // We never use HEAD (RemoteStorage servers are not required to support it),
+    // and we no longer probe the path with a trailing slash either: see the
+    // note at the top of this method.
 
 
     // File confirmed as directory via listing
@@ -1302,38 +1286,24 @@ export class RemoteStorageFileSystem extends FileSystem {
         mtimeMs: mtime, ctimeMs: mtime, atimeMs: mtime, birthtimeMs: mtime, nlink: 1 };
     }
 
-    // File not found in directory listing — but if parent dir wasn't readable,
-    // fall back to directory probe (trailing slash GET) as last resort.
-    const dirPath = path.endsWith('/') ? path : path + '/';
-    const dirUrl = this.buildUrl(dirPath);
-    loggers.stat.log(`stat(${path}): trying dir probe GET ${dirUrl}`);
-    try {
-      const response = await this.makeRequest(dirUrl, {
-        method: 'GET',
-        headers: { 'Accept': 'application/ld+json' },
-      });
-      loggers.stat.log(`stat(${path}): dir probe response status=${response.status}`);
-      if (response.ok) {
-        const contentType = response.headers.get('content-type') || '';
-        if (contentType.includes('application/ld+json') || contentType.includes('text/html')) {
-          this.logger.logResult('stat', path, `DIR mode=40755 (via dir probe)`);
-          loggers.stat.log(`stat(${path}): returning via dir probe, setting existenceCache=true`);
-          this.existenceCache.set(normalizePath(path), { exists: true, ts: Date.now() });
-          return { ino: 0, mode: 0o040755, uid: 0, gid: 0, size: 0,
-            mtimeMs: Date.now(), ctimeMs: Date.now(), atimeMs: Date.now(), birthtimeMs: Date.now(), nlink: 1 };
-        }
+    // Root / slash-only path: the directory itself is the only thing to check.
+    // No trailing-slash probe is needed either — a `200` + empty listing is
+    // indistinguishable from a nonexistent directory on 5apps.
+    if (!baseName) {
+      const rootListing = await this.ensureDirListing(path);
+      if (rootListing === null) {
+        loggers.stat.log(`stat(${path}): root directory not found → FileNotFoundError`);
+        this.logger.logResult('stat', path, 'FileNotFoundError', false);
+        throw new FileNotFoundError(path);
       }
-      if (response.status === 401 || response.status === 403) {
-        this.handleHttpError(response, path, 'stat');
-      }
-    } catch (error) {
-      if (error instanceof AuthenticationError || error instanceof PermissionDeniedError) {
-        throw error;
-      }
+      this.logger.logResult('stat', path, 'DIR mode=40755 (root)');
+      this.existenceCache.set(normalizePath(path), { exists: true, ts: Date.now() });
+      return { ino: 0, mode: 0o040755, uid: 0, gid: 0, size: 0,
+        mtimeMs: Date.now(), ctimeMs: Date.now(), atimeMs: Date.now(), birthtimeMs: Date.now(), nlink: 1 };
     }
 
     this.logger.logResult('stat', path, 'FileNotFoundError', false);
-    loggers.stat.log(`stat(${path}): → FileNotFoundError (all paths exhausted)`);
+    loggers.stat.log(`stat(${path}): → FileNotFoundError (not resolved from parent listing)`);
     throw new FileNotFoundError(path);
   }
 

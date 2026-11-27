@@ -87,9 +87,24 @@ function createServer(
       );
     }
 
-    // GET / HEAD：目录探测
-    if (dirs.has(url)) return Promise.resolve(okJson({ '@graph': [] }, { 'content-type': 'application/ld+json' }));
-    return Promise.resolve(notFound());
+  // GET / HEAD：目录探测。已存在的目录返回真实清单（列出其子目录），
+  // 这样 stat()/exists() 能从父清单里确认子目录存在。
+  if (dirs.has(url)) {
+    const items: Record<string, Record<string, string>> = {};
+    const prefixLen = url.length;
+    for (const d of dirs) {
+      if (d === url) continue;
+      if (d.startsWith(url)) {
+        const rest = d.slice(prefixLen);
+        const slash = rest.indexOf('/');
+        if (slash > 0) items[rest.slice(0, slash + 1)] = { ETag: 'mock' };
+      }
+    }
+    return Promise.resolve(
+      okJson({ '@context': 'http://remotestorage.io/spec/folder-description', items }, { 'content-type': 'application/ld+json' }),
+    );
+  }
+  return Promise.resolve(notFound());
   });
 
   return { fetchMock, calls, dirs };

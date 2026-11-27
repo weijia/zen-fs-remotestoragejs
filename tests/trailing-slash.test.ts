@@ -70,6 +70,16 @@ describe('Trailing slash handling', () => {
     });
   }
 
+  function listing(items: any[]) {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      headers: new Map([['content-type', 'application/ld+json']]),
+      json: () => Promise.resolve({ '@graph': items }),
+      text: () => Promise.resolve(JSON.stringify({ '@graph': items })),
+    });
+  }
+
   function setupFileResponse(path: string, content = 'test') {
     mockFetch.mockImplementation((url: string) => {
       if (url === baseUrl + '/app_data/configs/' + path) {
@@ -115,10 +125,12 @@ describe('Trailing slash handling', () => {
     });
 
     it('writeFile does NOT add trailing slash for file URLs', async () => {
-      mockFetch.mockResolvedValue({
-        ok: true,
-        status: 200,
-        headers: new Map(),
+      mockFetch.mockImplementation((url: string) => {
+        // stat() now resolves existence from the parent listing only, so the
+        // root listing must know `.meta/`.
+        if (url === baseUrl + '/app_data/configs/') return listing([{ '@id': '.meta/' }]);
+        if (url === baseUrl + '/app_data/configs/.meta/') return listing([]);
+        return Promise.resolve({ ok: true, status: 200, headers: new Map() });
       });
       await fs.writeFile('/.meta/backends.json', '{"version":1}');
       // writeFile now also writes a .mtime sidecar; check the main file PUT URL
@@ -133,16 +145,10 @@ describe('Trailing slash handling', () => {
 
   describe('stat with directory paths', () => {
     it('stat("/.meta") detects directory via readdir (no trailing slash from caller)', async () => {
-      // readdir is called first inside stat
+      // stat() resolves directories from the parent listing (root listing here).
       mockFetch.mockImplementation((url: string) => {
-        if (url.endsWith('/.meta/')) {
-          return Promise.resolve({
-            ok: true,
-            status: 200,
-            headers: new Map([['content-type', 'application/ld+json']]),
-            json: () => Promise.resolve({ '@graph': [{ '@id': 'backends.json' }] }),
-          });
-        }
+        if (url === baseUrl + '/app_data/configs/') return listing([{ '@id': '.meta/' }]);
+        if (url.endsWith('/.meta/')) return listing([{ '@id': 'backends.json' }]);
         return Promise.resolve({ ok: false, status: 404, headers: new Map() });
       });
 
@@ -152,14 +158,8 @@ describe('Trailing slash handling', () => {
 
     it('stat("/.meta/") also detects directory', async () => {
       mockFetch.mockImplementation((url: string) => {
-        if (url.endsWith('/.meta/')) {
-          return Promise.resolve({
-            ok: true,
-            status: 200,
-            headers: new Map([['content-type', 'application/ld+json']]),
-            json: () => Promise.resolve({ '@graph': [{ '@id': 'backends.json' }] }),
-          });
-        }
+        if (url === baseUrl + '/app_data/configs/') return listing([{ '@id': '.meta/' }]);
+        if (url.endsWith('/.meta/')) return listing([{ '@id': 'backends.json' }]);
         return Promise.resolve({ ok: false, status: 404, headers: new Map() });
       });
 
@@ -270,14 +270,8 @@ describe('Trailing slash handling', () => {
   describe('exists', () => {
     it('exists("/.meta") returns true for directory', async () => {
       mockFetch.mockImplementation((url: string) => {
-        if (url.endsWith('/.meta/')) {
-          return Promise.resolve({
-            ok: true,
-            status: 200,
-            headers: new Map([['content-type', 'application/ld+json']]),
-            json: () => Promise.resolve({ '@graph': [] }),
-          });
-        }
+        if (url === baseUrl + '/app_data/configs/') return listing([{ '@id': '.meta/' }]);
+        if (url.endsWith('/.meta/')) return listing([]);
         return Promise.resolve({ ok: false, status: 404, headers: new Map() });
       });
 

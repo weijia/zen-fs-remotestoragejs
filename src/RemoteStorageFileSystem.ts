@@ -414,6 +414,14 @@ export class RemoteStorageFileSystem extends FileSystem {
     // request per attempt. Only *cached/fresh* listings are consulted here,
     // never a refresh, so an externally created file still surfaces once the
     // listing expires.
+    // A previous request already proved this path is gone. Until the negative
+    // entry expires, answer from it: callers that poll a deleted path on every
+    // sync cycle (tombstone tidy-up, legacy descriptor lookups) would otherwise
+    // pay one 404 per cycle forever.
+    if (this.isRecentlyNotFound(path)) {
+      this.logger.logResult('readFile', path, 'FileNotFoundError (recent 404)', false);
+      throw new FileNotFoundError(path);
+    }
     if (await this.isProvablyAbsentFromListing(path)) {
       this.logger.logResult('readFile', path, 'FileNotFoundError (absent from fresh parent listing)', false);
       throw new FileNotFoundError(path);
@@ -448,6 +456,19 @@ export class RemoteStorageFileSystem extends FileSystem {
         `Failed to read file ${path}: ${error instanceof Error ? error.message : String(error)}`
       );
     }
+  }
+
+  /**
+   * True when a *recent* request already established that `path` does not exist.
+   *
+   * The negative entry is written whenever a GET/listing proves absence, and is
+   * dropped as soon as the path is written (or the TTL elapses), so a freshly
+   * created file is never hidden behind it.
+   */
+  private isRecentlyNotFound(path: string): boolean {
+    const cached = this.existenceCache.get(normalizePath(path));
+    if (!cached || cached.exists) return false;
+    return Date.now() - cached.ts < RemoteStorageFileSystem.NEGATIVE_CACHE_TTL;
   }
 
   /**
@@ -735,6 +756,10 @@ export class RemoteStorageFileSystem extends FileSystem {
   async readdir(path: string): Promise<string[]> {
     this.logger.log('readdir', path);
     path = this.validateAndNormalizePath(path, true);
+    if (this.isRecentlyNotFound(path)) {
+      this.logger.logResult('readdir', path, 'DirectoryNotFoundError (recent 404)', false);
+      throw new DirectoryNotFoundError(path);
+    }
     try {
       const entries = await this.ensureDirListing(path);
       if (!entries) {
@@ -1463,6 +1488,14 @@ export class RemoteStorageFileSystem extends FileSystem {
     this.logger.log('getRevision', path);
     path = this.validateAndNormalizePath(path);
 
+    // A recent 404 for this path is authoritative for the negative TTL: skip the
+    // parent-listing walk *and* the fallback GET probe. Polling callers otherwise
+    // repeat the probe on every cycle (one wasted request per path per cycle).
+    if (this.isRecentlyNotFound(path)) {
+      this.logger.logResult('getRevision', path, 'recent 404 → undefined');
+      return undefined;
+    }
+
     // Prefer deriving the revision from a directory listing (GET + cache),
     // exactly like readdir()/stat() do — never send a bare HEAD probe, since
     // many RemoteStorage servers (e.g. 5apps) respond 404 to HEAD on missing
@@ -1537,7 +1570,13 @@ export class RemoteStorageFileSystem extends FileSystem {
         }
         // Entry present but without an ETag — fall through to the GET probe below.
       } else {
+        // Parent directory is known to be absent (ensureDirListing resolves
+        // absence from cached listings without any request). The file cannot
+        // exist either — a GET probe here would only buy a 404, once per
+        // caller poll.
         this.logger.log('getRevision', path, { dirCheck: 'parent-dir-not-found' });
+        this.logger.logResult('getRevision', path, 'parent directory absent → undefined');
+        return undefined;
       }
     } catch (err) {
       this.logger.log('getRevision', path, { dirCheck: 'ensureDirListing-error', error: String(err) });

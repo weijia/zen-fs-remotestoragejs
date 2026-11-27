@@ -417,12 +417,36 @@ export class RemoteStorageFileSystem extends FileSystem {
       return data;
     } catch (error) {
       this.logger.logResult('readFile', path, error, false);
-      if (error instanceof FileNotFoundError || error instanceof RemoteStorageError) {
+      if (error instanceof FileNotFoundError) {
+        // Self-healing: a 404 for a path the cached listing still advertises
+        // means the file was deleted elsewhere. Drop it from the cached listing
+        // (and persist that), otherwise every later readdir() keeps advertising
+        // the dead entry and every caller keeps re-reading it — this is what
+        // made legacy/descriptor cleanup re-hit the same 404 on every connect.
+        this.existenceCache.set(normalizePath(path), { exists: false, ts: Date.now() });
+        await this.forgetListingEntry(path);
+        throw error;
+      }
+      if (error instanceof RemoteStorageError) {
         throw error;
       }
       throw new RemoteStorageError(
         `Failed to read file ${path}: ${error instanceof Error ? error.message : String(error)}`
       );
+    }
+  }
+
+  /**
+   * Drop one name from its parent's cached listing after the server said the
+   * path is gone. No network request: this is a local cache correction.
+   */
+  private async forgetListingEntry(path: string): Promise<void> {
+    try {
+      const parentPath = getParentPath(path);
+      const parentDir = parentPath ? `/${parentPath}/` : '/';
+      await this.patchDirListingEntry(parentDir, getBasename(path), null);
+    } catch {
+      // Cache bookkeeping must never mask the caller's error.
     }
   }
 

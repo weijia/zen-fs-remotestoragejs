@@ -77,9 +77,11 @@ interface ServerOptions {
  * - 文件：只有 existingFiles 里的返回 200，其余 404。
  */
 function createServer(opts: ServerOptions) {
-  const dirs = new Set(['/']);
-  const files = new Set(opts.existingFiles ?? []);
-  for (const d of opts.existingDirs) dirs.add(d);
+  // 内部统一用「相对 basePath、无前导斜杠」的形式：目录 `d/`、文件 `d/a.json`。
+  const norm = (p: string) => p.replace(/^\/+/, '');
+  const dirs = new Set(['']);
+  const files = new Set((opts.existingFiles ?? []).map(norm));
+  for (const d of opts.existingDirs) dirs.add(norm(d));
   const calls: { method: string; url: string }[] = [];
 
   const fetchMock = vi.fn((url: string, init?: RequestInit) => {
@@ -88,9 +90,8 @@ function createServer(opts: ServerOptions) {
     if (method !== 'GET') return Promise.resolve(notFound());
     if (!url.startsWith(rootUrl)) return Promise.resolve(notFound());
 
-    const relRaw = url.slice(rootUrl.length);
-    const rel = relRaw === '' ? '/' : relRaw;
-    if (rel.endsWith('/')) {
+    const rel = norm(url.slice(rootUrl.length));
+    if (rel === '' || rel.endsWith('/')) {
       // 目录：存在则给真实子项清单，不存在也给 200 空清单（5apps 行为）。
       if (!dirs.has(rel)) return Promise.resolve(emptyListing());
       const parent = rel;
@@ -102,7 +103,7 @@ function createServer(opts: ServerOptions) {
         if (slash > 0) items[rest.slice(0, slash + 1)] = { ETag: `dir-${rest.slice(0, slash)}` };
       }
       for (const f of files) {
-        const rest = parent === '/' ? f : (f.startsWith(parent) ? f.slice(parent.length) : null);
+        const rest = parent === '' ? f : (f.startsWith(parent) ? f.slice(parent.length) : null);
         if (!rest || rest.includes('/')) continue;
         items[rest] = { ETag: `file-${rest}`, 'Content-Length': 7 };
       }
@@ -168,6 +169,26 @@ describe('5apps 风格的「200 空清单 ≠ 目录存在」', () => {
     expect(stat.mode).toBe(0o040755);
   });
 
+  it('readFile 404 后自愈：把幽灵条目从缓存的父清单里抹掉，后续 readdir 不再列出', async () => {
+    const server = createServer({ existingDirs: ['/', '/d/'], existingFiles: ['/d/dead.json', '/d/live.json'] });
+    mockFetch.mockImplementation(server.fetchMock);
+    const fs = new RemoteStorageFileSystem(config);
+
+    expect((await fs.readdir('/d')).sort()).toEqual(['dead.json', 'live.json']);
+
+    // 服务端已删掉该文件，但本地清单仍是旧的
+    server.files.delete('d/dead.json');
+    await expect(fs.readFile('/d/dead.json')).rejects.toThrow(/not found|FileNotFound/i);
+
+    const after = await fs.readdir('/d');
+    expect(after).toEqual(['live.json']);
+
+    // 自愈是纯本地缓存修正，不需要额外请求
+    const before = server.calls.length;
+    await fs.readdir('/d');
+    expect(server.calls.length).toBe(before);
+  });
+
   it('清单里新增的文件在过期后仍能通过一次父清单刷新被发现', async () => {
     const server = createServer({ existingDirs: ['/'], existingFiles: ['late.txt'] });
     mockFetch.mockImplementation(server.fetchMock);
@@ -177,3 +198,5 @@ describe('5apps 风格的「200 空清单 ≠ 目录存在」', () => {
     expect(stat.mode).toBe(0o100644);
   });
 });
+
+

@@ -405,6 +405,20 @@ export class RemoteStorageFileSystem extends FileSystem {
   async readFile(path: string): Promise<Uint8Array> {
     this.logger.log('readFile', path);
     path = this.validateAndNormalizePath(path);
+
+    // Zero-request rejection: when the cached directory listings prove that the
+    // path cannot exist (its parent listing is fresh and lacks the name, or the
+    // parent itself is provably absent), a GET would only buy a 404. This is
+    // what keeps callers that poll for a legacy/removed file (e.g. the old
+    // `.meta/app-data-groups/*.json` descriptors) from generating one network
+    // request per attempt. Only *cached/fresh* listings are consulted here,
+    // never a refresh, so an externally created file still surfaces once the
+    // listing expires.
+    if (await this.isProvablyAbsentFromListing(path)) {
+      this.logger.logResult('readFile', path, 'FileNotFoundError (absent from fresh parent listing)', false);
+      throw new FileNotFoundError(path);
+    }
+
     const url = this.buildUrl(path);
     try {
       const response = await this.makeRequest(url, { method: 'GET' });
@@ -434,6 +448,36 @@ export class RemoteStorageFileSystem extends FileSystem {
         `Failed to read file ${path}: ${error instanceof Error ? error.message : String(error)}`
       );
     }
+  }
+
+  /**
+   * True when the *cached* directory listings prove that `path` does not exist.
+   *
+   * Walks up the tree: the first ancestor whose listing is cached decides the
+   * answer. A listing that lacks the child name means "not there"; if the parent
+   * listing itself is not cached, the parent path is checked against its own
+   * parent in the next iteration (`a/b/c` where `a/b` is provably absent ⇒ `c`
+   * is absent too). If nothing is known within a few levels, returns `false`
+   * and the caller simply performs the request.
+   */
+  private async isProvablyAbsentFromListing(path: string): Promise<boolean> {
+    await this.ensureCacheLoaded();
+    let target = normalizePath(path);
+    for (let depth = 0; depth < 8; depth++) {
+      if (!target) return false;
+      const parentPath = getParentPath(target);
+      // Top level: the parent is the sync root itself, whose listing is cached
+      // under '/' — it is just as authoritative as any other listing.
+      const parentDir = parentPath ? `/${parentPath}/` : '/';
+      const listing = this.getCachedDirListing(parentDir);
+      if (listing) {
+        return !listing.has(getBasename(target));
+      }
+      if (!parentPath) return false; // root listing not cached — nothing known
+      // Parent listing unknown — walk one level up and re-decide.
+      target = parentDir;
+    }
+    return false;
   }
 
   /**

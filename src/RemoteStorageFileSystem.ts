@@ -41,6 +41,12 @@ interface DirEntry {
   etag?: string | null;
   size?: number;
   lastModified?: string;
+  /**
+   * Precise mtime (ms) resolved from the `.mtime` sidecar, cached on the
+   * entry itself. While the directory listing is valid this is the authoritative
+   * value, so an unchanged directory needs no per-file sidecar GET at all.
+   */
+  mtime?: number;
 }
 
 /**
@@ -106,6 +112,16 @@ export class RemoteStorageFileSystem extends FileSystem {
     { etag: string | null; ts: number; entries: Map<string, DirEntry> }
   >();
   private static readonly DIR_LISTING_TTL = 300_000; // 5 minutes (fallback)
+
+  /**
+   * Timestamp of the last successful validation of `syncRootPath`. It works as
+   * the "generation" of the whole cached subtree: when a listing expires we ask
+   * the root once (conditional GET); a 304 re-stamps every cached listing below
+   * it, a 200 re-stamps only those subtrees whose own ETag is unchanged.
+   */
+  private rootValidatedAt = 0;
+  /** Coalesces concurrent root validations into a single request. */
+  private rootGatePromise: Promise<void> | null = null;
 
   /** One cached directory entry (a child of some directory). */
   private static readonly EMPTY_DIR: DirEntry = {
@@ -1462,9 +1478,18 @@ export class RemoteStorageFileSystem extends FileSystem {
           return undefined;
         }
         if (entry.isDir) {
-          // It's actually a directory — return its own ETag, no HEAD.
+          // It's actually a directory. Resolve its own ETag through the normal
+          // listing path (root gate → conditional GET), so the returned value is
+          // a *validated* revision rather than whatever stale entry happened to
+          // be in the cache map.
           isDir = true;
-          const rev = this.getCachedDirEtag(`${parentDir}${baseName}/`) ?? undefined;
+          const dirPath = `${parentDir}${baseName}/`;
+          const entries = await this.ensureDirListing(dirPath);
+          if (entries === null) {
+            this.logger.logResult('getRevision', path, 'directory not found (null listing)');
+            return undefined;
+          }
+          const rev = this.getCachedDirEtag(dirPath) ?? undefined;
           this.logger.logResult('getRevision', path, rev ?? 'no-dir-etag', rev !== undefined);
           return rev;
         }
@@ -1472,7 +1497,7 @@ export class RemoteStorageFileSystem extends FileSystem {
           this.logger.logResult('getRevision', path, `etag=${entry.etag} (from dir listing)`);
           return entry.etag;
         }
-        // Entry present but without an ETag — fall through to HEAD below.
+        // Entry present but without an ETag — fall through to the GET probe below.
       } else {
         this.logger.log('getRevision', path, { dirCheck: 'parent-dir-not-found' });
       }
@@ -1670,8 +1695,10 @@ export class RemoteStorageFileSystem extends FileSystem {
     const age = Date.now() - cached.ts;
     const ttl = RemoteStorageFileSystem.DIR_LISTING_TTL;
     if (age >= ttl) {
-      loggers.dir.log(`getCachedDirListing(${dirPath}) key=${key}: EXPIRED (age=${age}ms >= TTL=${ttl}ms, ts=${cached.ts}, now=${Date.now()}) → deleting cache entry, will trigger network fetch`);
-      this.dirListingCache.delete(key); // long-TTL fallback expiry
+      // Keep the entry: its ETag is still a valid conditional-request validator,
+      // and the root gate needs the old child ETags to decide which subtrees
+      // survived a change. Expiry only means "not usable as a read answer".
+      loggers.dir.log(`getCachedDirListing(${dirPath}) key=${key}: EXPIRED (age=${age}ms >= TTL=${ttl}ms, ts=${cached.ts}, now=${Date.now()}) → treated as stale, entry kept for If-None-Match`);
       return null;
     }
     loggers.dir.log(`getCachedDirListing(${dirPath}) key=${key}: FRESH (age=${age}ms < TTL=${ttl}ms, ts=${cached.ts}, now=${Date.now()}) → returning ${cached.entries.size} entries`);
@@ -1712,100 +1739,57 @@ export class RemoteStorageFileSystem extends FileSystem {
   }
 
   /**
-   * Ensure a directory listing is in the cache, fetching from the network if
-   * necessary. This is the single shared entry point used by readdir(),
-   * stat(), and getRevision() to obtain directory entries.
-   *
-   * @param dirPath Directory path (with or without trailing slash)
-   * @returns The cached entries map, or `null` if the directory doesn't exist (404)
+   * Cached ETag of a directory regardless of whether the entry has expired.
+   * Used as the `If-None-Match` validator: an expired listing's ETag is still
+   * perfectly good for asking the server "did this change?".
    */
-  private async ensureDirListing(dirPath: string): Promise<Map<string, DirEntry> | null> {
-    await this.ensureCacheLoaded();
+  private getAnyDirEtag(dirPath: string): string | null {
+    return this.dirListingCache.get(normalizePath(dirPath))?.etag ?? null;
+  }
 
-    // 0. If root '/' is requested but basePath is empty, redirect to
-    //    syncRootPath (e.g. 'app_data/') to avoid 401 on the account root.
-    //    When basePath is set, '/' already maps to basePath via buildUrl().
-    const normalized = normalizePath(dirPath);
-    if (!normalized && !this.config.basePath && this.syncRootPath !== '/') {
-      loggers.dir.log(`ensureDirListing('${dirPath}') → redirect to syncRootPath '${this.syncRootPath}'`);
-      return this.ensureDirListing(this.syncRootPath);
+  /** True when cache key `key` is `prefix` itself or lives under it. */
+  private listingKeyMatches(key: string, prefix: string): boolean {
+    if (!prefix) return true;
+    return key === prefix || key.startsWith(`${prefix}/`);
+  }
+
+  /**
+   * Re-stamp `prefix` and every cached listing under it as validated `now`.
+   * This is the "trust propagation": an unchanged directory's ETag proves that
+   * its whole subtree is unchanged, so no descendant needs a network round-trip.
+   */
+  private stampListingSubtree(prefix: string, ts: number): number {
+    let stamped = 0;
+    for (const [key, value] of this.dirListingCache) {
+      if (!this.listingKeyMatches(key, prefix)) continue;
+      value.ts = ts;
+      stamped++;
     }
+    if (stamped > 0) this.scheduleSave();
+    return stamped;
+  }
 
-    // 1. Check cache first
-    const cached = this.getCachedDirListing(dirPath);
-    if (cached) {
-      loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: cache HIT (${cached.size} entries)`);
-      return cached;
+  /**
+   * Mark `prefix` and its subtree stale while keeping the entries and ETags, so
+   * the next access revalidates with a conditional GET instead of re-downloading.
+   */
+  private invalidateListingSubtree(prefix: string): number {
+    let dropped = 0;
+    for (const [key, value] of this.dirListingCache) {
+      if (!this.listingKeyMatches(key, prefix)) continue;
+      value.ts = 0;
+      dropped++;
     }
+    if (dropped > 0) this.scheduleSave();
+    return dropped;
+  }
 
-    // 2. Verify via parent directory listing that dirPath is actually a directory.
-    //    This avoids sending a pointless GET to a path that the parent listing
-    //    already knows is a file (isDir=false) or doesn't exist at all.
-    //    Top-level dirs (parentPath='') skip — their parent is the account
-    //    root '/', which is NOT accessible with a scoped Bearer token and would
-    //    return 401. Instead, we fetch the top-level dir directly; if it doesn't
-    //    exist, the server returns 404.
-    const parentPath = getParentPath(normalized);
-    if (parentPath) {
-      // Only verify parent for nested dirs (parentPath is non-empty).
-      const parentDir = `/${parentPath}/`;
-      // Recursively ensure the parent directory listing is available.
-      // This will fetch it from the network if it's not cached yet.
-      const parentListing = await this.ensureDirListing(parentDir);
-      if (parentListing) {
-        const baseName = getBasename(normalized);
-        const entry = parentListing.get(baseName);
-        if (entry && !entry.isDir) {
-          // Parent listing says this path is a file, not a directory.
-          loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: parent listing says "${baseName}" is a file (isDir=false), skipping fetch`);
-          return null;
-        }
-        if (!entry) {
-          // Parent listing exists but doesn't contain this entry — directory doesn't exist.
-          loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: "${baseName}" not in parent listing, skipping fetch`);
-          return null;
-        }
-        // entry exists and isDir=true — proceed to fetch the directory listing
-        loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: parent listing confirms "${baseName}" is a directory, proceeding to fetch`);
-      }
-      // If parentListing is null (parent doesn't exist), this directory can't exist either.
-      if (parentListing === null) {
-        loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: parent directory "${parentDir}" does not exist, skipping fetch`);
-        return null;
-      }
-    }
-
-    // 3. Cache miss — fetch from network
-    //    ensureDirectoryPath() adds trailing slash so buildUrl() generates a directory URL
-    //    (RemoteStorage requires directory URLs to end with '/')
-    const dirUrl = this.buildUrl(ensureDirectoryPath(normalized));
-    // Check if we had a previous ETag for this directory (from the deleted/expired cache entry)
-    // This helps understand whether a conditional request could have been used.
-    const previousEtag = this.getCachedDirEtag(normalized);
-    loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: CACHE MISS (expired or not cached), fetching ${dirUrl} — previousEtag=${previousEtag ?? 'null'}`);
-    loggers.sync.log(`ensureDirListing NETWORK REQUEST: ${dirUrl} (dirPath=${dirPath}, previousEtag=${previousEtag ?? 'null'})`);
-
-    const response = await this.makeRequest(dirUrl, {
-      method: 'GET',
-      headers: { 'Accept': 'application/ld+json' },
-    });
-
-    loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: network response status=${response.status} etag=${response.headers.get('ETag') ?? 'null'}`);
-
-    if (!response.ok) {
-      if (response.status === 404) {
-        loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: 404 — directory not found`);
-        return null;
-      }
-      this.handleHttpError(response, normalized, 'ensureDirListing');
-    }
-
-    // 4. Parse response (JSON-LD or HTML fallback)
+  /** Parse a directory listing response body (JSON-LD primary, HTML fallback). */
+  private async parseDirListingBody(response: Response): Promise<DirEntry[]> {
     const contentType = response.headers.get('content-type') || '';
-    let entries: DirEntry[];
+    const entries: DirEntry[] = [];
     if (contentType.includes('application/ld+json')) {
       const listing = await response.json();
-      entries = [];
       if (listing['@graph']) {
         for (const item of listing['@graph']) {
           if (item['@id'] && item['@id'] !== './') {
@@ -1846,14 +1830,227 @@ export class RemoteStorageFileSystem extends FileSystem {
     } else {
       const html = await response.text();
       const names = this.parseHtmlDirectoryListing(html);
-      entries = names.map(name => ({ name, isDir: name.endsWith('/'), etag: undefined }));
+      for (const name of names) {
+        entries.push({ name, isDir: name.endsWith('/'), etag: undefined });
+      }
+    }
+    return entries;
+  }
+
+  /**
+   * Conditional GET for one directory listing.
+   *
+   * Sends `If-None-Match` whenever an ETag for this directory is known (even if
+   * the cached entry has expired), so an unchanged directory costs a 304 with
+   * an empty body instead of the full JSON-LD payload.
+   *
+   * @returns `null` when the directory does not exist (404).
+   */
+  private async fetchDirListing(
+    dirPath: string,
+    opts: { quiet?: boolean; force?: boolean } = {},
+  ): Promise<{ entries: Map<string, DirEntry>; etag: string | null; notModified: boolean } | null> {
+    const normalized = normalizePath(dirPath);
+    const dirUrl = this.buildUrl(ensureDirectoryPath(normalized));
+    const previousEtag = opts.force ? null : this.getAnyDirEtag(normalized);
+    if (!opts.quiet) {
+      loggers.dir.log(`fetchDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: GET ${dirUrl} — If-None-Match=${previousEtag ?? 'none'}`);
+      loggers.sync.log(`fetchDirListing NETWORK REQUEST: ${dirUrl} (dirPath=${dirPath}, ifNoneMatch=${previousEtag ?? 'none'})`);
     }
 
-    // 5. Cache and return
-    this.cacheDirListing(normalized, entries, response.headers.get('ETag'));
-    const result = this.getCachedDirListing(normalized);
-    loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: fetched and cached ${entries.length} entries (etag=${response.headers.get('ETag') ?? 'null'})`);
-    return result;
+    const headers: Record<string, string> = { 'Accept': 'application/ld+json' };
+    if (previousEtag) headers['If-None-Match'] = previousEtag;
+
+    const response = await this.makeRequest(dirUrl, { method: 'GET', headers });
+
+    if (response.status === 304) {
+      const existing = this.dirListingCache.get(normalized);
+      if (existing) {
+        existing.ts = Date.now();
+        this.scheduleSave();
+        loggers.dir.log(`fetchDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: 304 Not Modified — reusing ${existing.entries.size} cached entries`);
+        return { entries: existing.entries, etag: previousEtag, notModified: true };
+      }
+      // No local copy to reuse (shouldn't happen) — retry without the validator.
+      loggers.dir.log(`fetchDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: 304 but nothing cached, retrying unconditionally`);
+      return this.fetchDirListing(dirPath, { quiet: opts.quiet, force: true });
+    }
+
+    if (response.status === 404) {
+      loggers.dir.log(`fetchDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: 404 — directory not found`);
+      return null;
+    }
+    if (!response.ok) {
+      this.handleHttpError(response, normalized, 'ensureDirListing');
+    }
+
+    const entries = await this.parseDirListingBody(response);
+    const etag = response.headers.get('ETag');
+    this.cacheDirListing(normalized, entries, etag ?? null);
+    const cached = this.dirListingCache.get(normalized)!;
+    loggers.dir.log(`fetchDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: 200 — cached ${entries.length} entries (etag=${etag ?? 'null'})`);
+    return { entries: cached.entries, etag: etag ?? null, notModified: false };
+  }
+
+  /**
+   * Root gate: one conditional GET on `syncRootPath` decides the validity of the
+   * whole cached subtree.
+   *
+   * - 304 → every cached listing is still valid; re-stamp them all (no other
+   *   request), which is what makes "connect = 1 request" possible.
+   * - 200 → compare each child directory's ETag (carried by the fresh root
+   *   listing) against the cached one; unchanged subtrees are re-stamped,
+   *   changed ones are marked stale so they revalidate with their own 304.
+   */
+  private async ensureListingFreshnessViaRoot(): Promise<void> {
+    await this.ensureCacheLoaded();
+    if (this.rootValidatedAt !== 0 && Date.now() - this.rootValidatedAt < RemoteStorageFileSystem.DIR_LISTING_TTL) {
+      return;
+    }
+    if (this.rootGatePromise) {
+      await this.rootGatePromise;
+      return;
+    }
+    this.rootGatePromise = (async () => {
+      const rootKey = normalizePath(this.syncRootPath);
+      // Snapshot the known children *before* the root listing is replaced.
+      const prevRoot = this.dirListingCache.get(rootKey);
+      const prevChildren = new Map<string, string | null>();
+      if (prevRoot) {
+        for (const [name, entry] of prevRoot.entries) {
+          if (entry.isDir) prevChildren.set(name, entry.etag ?? null);
+        }
+      }
+      try {
+        const fetched = await this.fetchDirListing(this.syncRootPath, { quiet: true });
+        const now = Date.now();
+        if (!fetched) {
+          // Root is gone — trust nothing below it.
+          this.invalidateListingSubtree('');
+          this.rootValidatedAt = now;
+          return;
+        }
+        if (fetched.notModified) {
+          const stamped = this.stampListingSubtree('', now);
+          this.rootValidatedAt = now;
+          loggers.dir.log(`root gate(${this.syncRootPath}): 304 → ${stamped} cached listing(s) re-stamped, zero subtree requests`);
+          return;
+        }
+        let kept = 0;
+        let dropped = 0;
+        for (const [name, prevEtag] of prevChildren) {
+          const fresh = fetched.entries.get(name);
+          const prefix = rootKey ? `${rootKey}/${name}` : name;
+          if (fresh && fresh.isDir && prevEtag && fresh.etag && prevEtag === fresh.etag) {
+            this.stampListingSubtree(prefix, now);
+            kept++;
+          } else {
+            this.invalidateListingSubtree(prefix);
+            dropped++;
+          }
+        }
+        this.rootValidatedAt = now;
+        loggers.dir.log(`root gate(${this.syncRootPath}): 200 → kept ${kept} unchanged subtree(s), invalidated ${dropped}`);
+      } catch (err) {
+        // Network failure: keep the cached data as-is (offline-ish behaviour),
+        // but avoid retrying the gate on every subsequent access.
+        this.rootValidatedAt = Date.now();
+        loggers.dir.log(`root gate(${this.syncRootPath}) failed: ${err}`);
+      } finally {
+        this.rootGatePromise = null;
+      }
+    })();
+    await this.rootGatePromise;
+  }
+
+  /**
+   * Ensure a directory listing is in the cache, fetching from the network if
+   * necessary. This is the single shared entry point used by readdir(),
+   * stat(), and getRevision() to obtain directory entries.
+   *
+   * @param dirPath Directory path (with or without trailing slash)
+   * @returns The cached entries map, or `null` if the directory doesn't exist (404)
+   */
+  private async ensureDirListing(dirPath: string): Promise<Map<string, DirEntry> | null> {
+    await this.ensureCacheLoaded();
+
+    // 0. If root '/' is requested but basePath is empty, redirect to
+    //    syncRootPath (e.g. 'app_data/') to avoid 401 on the account root.
+    //    When basePath is set, '/' already maps to basePath via buildUrl().
+    const normalized = normalizePath(dirPath);
+    if (!normalized && !this.config.basePath && this.syncRootPath !== '/') {
+      loggers.dir.log(`ensureDirListing('${dirPath}') → redirect to syncRootPath '${this.syncRootPath}'`);
+      return this.ensureDirListing(this.syncRootPath);
+    }
+
+    // 1. Check cache first
+    const cached = this.getCachedDirListing(dirPath);
+    if (cached) {
+      loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: cache HIT (${cached.size} entries)`);
+      return cached;
+    }
+
+    // 1b. Stale cached entry — validate the sync root once before spending a
+    //     request on this directory. A 304 there proves the whole subtree is
+    //     unchanged and re-stamps every cached listing, so this returns from
+    //     cache. Only worth doing when we actually hold both this directory's
+    //     stale listing and the root's ETag; with nothing cached there is
+    //     nothing to protect and a direct GET is cheaper.
+    const staleEntry = this.dirListingCache.get(normalizePath(dirPath));
+    if (staleEntry && this.dirListingCache.has(normalizePath(this.syncRootPath))) {
+      await this.ensureListingFreshnessViaRoot();
+      const revalidated = this.getCachedDirListing(dirPath);
+      if (revalidated) {
+        loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: cache HIT after root gate (${revalidated.size} entries)`);
+        return revalidated;
+      }
+    }
+
+    // 2. Verify via parent directory listing that dirPath is actually a directory.
+    //    This avoids sending a pointless GET to a path that the parent listing
+    //    already knows is a file (isDir=false) or doesn't exist at all.
+    //    Top-level dirs (parentPath='') skip — their parent is the account
+    //    root '/', which is NOT accessible with a scoped Bearer token and would
+    //    return 401. Instead, we fetch the top-level dir directly; if it doesn't
+    //    exist, the server returns 404.
+    const parentPath = getParentPath(normalized);
+    if (parentPath) {
+      // Only verify parent for nested dirs (parentPath is non-empty).
+      const parentDir = `/${parentPath}/`;
+      // Recursively ensure the parent directory listing is available.
+      // This will fetch it from the network if it's not cached yet.
+      const parentListing = await this.ensureDirListing(parentDir);
+      if (parentListing) {
+        const baseName = getBasename(normalized);
+        const entry = parentListing.get(baseName);
+        if (entry && !entry.isDir) {
+          // Parent listing says this path is a file, not a directory.
+          loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: parent listing says "${baseName}" is a file (isDir=false), skipping fetch`);
+          return null;
+        }
+        if (!entry) {
+          // Parent listing exists but doesn't contain this entry — directory doesn't exist.
+          loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: "${baseName}" not in parent listing, skipping fetch`);
+          return null;
+        }
+        // entry exists and isDir=true — proceed to fetch the directory listing
+        loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: parent listing confirms "${baseName}" is a directory, proceeding to fetch`);
+      }
+      // If parentListing is null (parent doesn't exist), this directory can't exist either.
+      if (parentListing === null) {
+        loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: parent directory "${parentDir}" does not exist, skipping fetch`);
+        return null;
+      }
+    }
+
+    // 3. Stale/missing — conditional GET (If-None-Match when we know the ETag).
+    //    A 304 keeps the cached entries and only refreshes their timestamp.
+    const fetched = await this.fetchDirListing(normalized, { quiet: true });
+    if (!fetched) {
+      loggers.dir.log(`ensureDirListing(${dirPath}) backend=${this.backendName} scope=${this.backendScope}: directory not found`);
+      return null;
+    }
+    return fetched.entries;
   }
 
   /**
@@ -1988,6 +2185,7 @@ export class RemoteStorageFileSystem extends FileSystem {
   clearExistenceCache(): void {
     this.existenceCache.clear();
     this.dirListingCache.clear();
+    this.rootValidatedAt = 0;
     this.scheduleSave();
   }
 
@@ -2025,12 +2223,31 @@ export class RemoteStorageFileSystem extends FileSystem {
         this.mtimeCache.set(normalized, mtime);
         // Persist to IndexedDB
         this.mtimeStore.set(normalized, mtime).catch(() => {});
+        // Keep the directory listing entry in sync, so stat() of a sibling
+        // directory scan can answer from the listing without a sidecar GET.
+        const slash = sidecarPath.lastIndexOf('/');
+        const sidecarDir = slash >= 0 ? sidecarPath.slice(0, slash) : '';
+        const sidecarName = slash >= 0 ? sidecarPath.slice(slash + 1) : sidecarPath;
+        this.patchListingMtime(sidecarDir, sidecarName, mtime);
         this.logger.logResult('writeMtimeSidecar', filePath, `mtime=${mtime}`);
       }
     } catch (error) {
       // Sidecar write failure is non-fatal — log and continue
       this.logger.logResult('writeMtimeSidecar', filePath, error, false);
     }
+  }
+
+  /**
+   * Record a resolved sidecar mtime on its already-cached directory listing
+   * entry. No-op when the directory listing isn't cached — the next full listing
+   * will simply resolve the sidecar again.
+   */
+  private patchListingMtime(dirPath: string, sidecarName: string, mtime: number): void {
+    const key = normalizePath(dirPath);
+    const entry = this.dirListingCache.get(key)?.entries.get(sidecarName);
+    if (!entry) return;
+    entry.mtime = mtime;
+    this.scheduleSave();
   }
 
   /**
@@ -2057,19 +2274,28 @@ export class RemoteStorageFileSystem extends FileSystem {
       return idbCached;
     }
 
-    // 3. Check dirListingCache — if the sidecar file is NOT in the directory
-    //    listing, we know it doesn't exist and can skip the network request.
-    //    The directory listing (cached from readdir) includes sidecar files.
+    // 3. Check dirListingCache — the listing is only used when it is *fresh*
+    //    (validated in the current root-gate generation). While it is valid,
+    //    an entry's `mtime` (filled in after the first sidecar read) is
+    //    authoritative, and a missing sidecar entry means "no sidecar at all".
+    //    Both cases need no per-file GET.
     const sidecarPath = mtimePathFor(filePath);
     const lastSlash = sidecarPath.lastIndexOf('/');
     const sidecarDir = lastSlash >= 0 ? sidecarPath.slice(0, lastSlash) : '';
     const sidecarName = lastSlash >= 0 ? sidecarPath.slice(lastSlash + 1) : sidecarPath;
     if (sidecarDir) {
       const dirEntries = this.getCachedDirListing(sidecarDir);
-      if (dirEntries !== null && !dirEntries.has(sidecarName)) {
-        // Sidecar is definitely not in the directory listing — skip the GET.
-        // Cache the negative result to avoid re-checking on future stat() calls.
-        return undefined;
+      if (dirEntries !== null) {
+        const entry = dirEntries.get(sidecarName);
+        if (!entry) {
+          // Sidecar is definitely not in the validated listing — skip the GET.
+          return undefined;
+        }
+        if (typeof entry.mtime === 'number') {
+          this.mtimeCache.set(normalized, entry.mtime);
+          this.mtimeStore.set(normalized, entry.mtime).catch(() => {});
+          return entry.mtime;
+        }
       }
     }
 
@@ -2086,6 +2312,9 @@ export class RemoteStorageFileSystem extends FileSystem {
         this.mtimeCache.set(normalized, parsed.mtime);
         // Persist to IndexedDB
         this.mtimeStore.set(normalized, parsed.mtime).catch(() => {});
+        // Also record it on the listing entry (persisted with the listing), so
+        // a later session reusing this listing needs no sidecar GET.
+        this.patchListingMtime(sidecarDir, sidecarName, parsed.mtime);
         return parsed.mtime;
       }
       return undefined;

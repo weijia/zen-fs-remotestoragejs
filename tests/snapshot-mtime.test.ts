@@ -19,6 +19,9 @@ describe('Snapshot (shouldSync)', () => {
     token: 'test-token',
     basePath: '/app_data/',
     preciseMtime: false, // disable sidecar for snapshot-only tests
+    // No shared process-wide cache file — a restored listing from another
+    // test (same namespace) would be served as fresh and break the mocks.
+    persistCache: false,
   };
 
   beforeEach(() => {
@@ -137,6 +140,7 @@ describe('Precise mtime (.mtime sidecar)', () => {
     token: 'test-token',
     basePath: '/app_data/',
     preciseMtime: true,
+    persistCache: false,
   };
 
   beforeEach(() => {

@@ -167,8 +167,23 @@ describe('Trailing slash handling', () => {
       expect(result.mode).toBe(0o040755);
     });
 
-    it('stat("/my-app/config.json") detects file via HEAD', async () => {
+    it('stat("/my-app/config.json") detects file via directory listing', async () => {
+      // A file is resolved from its parent listing (no HEAD probe — RemoteStorage
+      // servers are not required to support HEAD).
       mockFetch.mockImplementation((url: string) => {
+        const listing = (items: any[]) =>
+          Promise.resolve({
+            ok: true,
+            status: 200,
+            headers: new Map([['content-type', 'application/ld+json']]),
+            json: () => Promise.resolve({ '@graph': items }),
+          });
+        if (url === baseUrl + '/app_data/configs/') {
+          return listing([{ '@id': 'my-app/' }]);
+        }
+        if (url === baseUrl + '/app_data/configs/my-app/') {
+          return listing([{ '@id': 'config.json', 'Content-Length': '42' }]);
+        }
         if (url === baseUrl + '/app_data/configs/my-app/config.json') {
           return Promise.resolve({
             ok: true,
@@ -179,15 +194,12 @@ describe('Trailing slash handling', () => {
             ]),
           });
         }
-        // readdir fails → not a directory
-        if (url.endsWith('/my-app/config.json/')) {
-          return Promise.resolve({ ok: false, status: 404, headers: new Map() });
-        }
         return Promise.resolve({ ok: false, status: 404, headers: new Map() });
       });
 
       const result = await fs.stat('/my-app/config.json');
       expect(result.mode).toBe(0o100644); // file mode
+      expect(result.size).toBe(42);
     });
   });
 
@@ -285,7 +297,18 @@ describe('Trailing slash handling', () => {
   describe('rename', () => {
     it('rename file uses file URLs without trailing slash', async () => {
       mockFetch.mockImplementation((url: string, init?: RequestInit) => {
-        // old.txt — used by HEAD (stat), GET (readFile), DELETE (unlink)
+        // Parent listing: stat('/old.txt') resolves the file from it.
+        if (url === baseUrl + '/app_data/configs/') {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            headers: new Map([['content-type', 'application/ld+json']]),
+            json: () => Promise.resolve({
+              '@graph': [{ '@id': 'old.txt', 'Content-Length': '5', ETag: 'old-1' }],
+            }),
+          });
+        }
+        // old.txt — used by GET (readFile), DELETE (unlink)
         if (url === baseUrl + '/app_data/configs/old.txt') {
           const method = init?.method || 'GET';
           if (method === 'DELETE') {
@@ -297,13 +320,9 @@ describe('Trailing slash handling', () => {
             arrayBuffer: () => Promise.resolve(new TextEncoder().encode('hello').buffer),
           });
         }
-        // new.txt — used by HEAD (exists) and PUT (writeFile)
+        // new.txt — used by PUT (writeFile)
         if (url === baseUrl + '/app_data/configs/new.txt') {
-          const method = init?.method || 'GET';
-          if (method === 'PUT') {
-            return Promise.resolve({ ok: true, status: 200, headers: new Map() });
-          }
-          return Promise.resolve({ ok: false, status: 404, headers: new Map() });
+          return Promise.resolve({ ok: true, status: 200, headers: new Map() });
         }
         return Promise.resolve({ ok: false, status: 404, headers: new Map() });
       });

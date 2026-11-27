@@ -49,6 +49,10 @@ const config: RemoteStorageConfig = {
   token: 'test-token',
   basePath: '/app_data/',
   preciseMtime: false, // sidecars are irrelevant to this test
+  // Tests must not share the process-wide default cache file
+  // (<cwd>/.zen-fs-remotestorage-cache.json): listings restored from another
+  // test's run would be served as "fresh" and shadow the mocked responses.
+  persistCache: false,
 };
 
 describe('RemoteStorageFileSystem: .keep hidden from readdir', () => {

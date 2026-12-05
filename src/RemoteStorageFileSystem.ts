@@ -401,8 +401,28 @@ export class RemoteStorageFileSystem extends FileSystem {
 
   /**
    * Read file contents
+   *
+   * `encoding` 来自 `SyncableFS` 契约（zen-fs-config `CONTRACT.zh-CN.md` §2.3 / §6.5）：
+   * 传了就返回 string，不传才返回 Uint8Array。忽略这个参数会让上层拿到
+   * `Uint8Array` 却按 string 用（`JSON.parse` 直接抛错），所以两种调用形态都必须支持。
    */
-  async readFile(path: string): Promise<Uint8Array> {
+  readFile(path: string): Promise<Uint8Array>;
+  readFile(path: string, encoding: string): Promise<string>;
+  async readFile(path: string, encodingOrOptions?: any): Promise<Uint8Array | string> {
+    const data = await this.readFileBytes(path);
+    const enc =
+      typeof encodingOrOptions === 'string'
+        ? encodingOrOptions
+        : encodingOrOptions && typeof encodingOrOptions === 'object'
+          ? encodingOrOptions.encoding
+          : undefined;
+    if (enc) {
+      return new TextDecoder(enc).decode(data);
+    }
+    return data;
+  }
+
+  private async readFileBytes(path: string): Promise<Uint8Array> {
     this.logger.log('readFile', path);
     path = this.validateAndNormalizePath(path);
 
